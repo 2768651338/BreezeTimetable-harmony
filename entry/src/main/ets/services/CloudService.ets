@@ -1,0 +1,478 @@
+import { http } from '@kit.NetworkKit';
+import { url } from '@kit.ArkTS';
+import { AppData, AuthSession, Course, Exam, PartnerRelation, currentWeek, localDate } from '../model/Models';
+import { SnapshotCodec, SnapshotJson } from './SnapshotCodec';
+import { AppStore } from './AppStore';
+import { AiCourseCodec } from './AiCourseCodec';
+import { ShareCode } from './ShareCode';
+import { EduCourseCodec } from './EduCourseCodec';
+import { AppEnvironment } from './AppEnvironment';
+
+export class AppLink {
+  name: string = '';
+  url: string = '';
+}
+
+export class AppConfig {
+  name: string = '晚风课表';
+  description: string = '晚风课表帮助你管理课程与考试，支持教务导入、课表分享、云端备份与恢复。';
+  website: string = 'https://www.yuncampus.cn/';
+  logo: string = '';
+  mail: string = '';
+  links: AppLink[] = [];
+  partners: AppLink[] = [];
+  notices: string[] = [];
+
+  static canonicalBrand(value: string): string {
+    return value.split('云枢课表').join('晚风课表');
+  }
+
+  static httpUrl(value: string): string {
+    if (!value.trim() || value.length > 4096 || /[\x00-\x1f\x7f]/.test(value)) { return ''; }
+    try {
+      const address = new url.URL(value.trim());
+      return ['http:', 'https:'].includes(address.protocol) && address.hostname && !address.username && !address.password ? address.toString() : '';
+    } catch (_) { return ''; }
+  }
+
+  static mailAddress(value: string): string {
+    const address = value.trim();
+    return address.length <= 320 && /^[^\s@<>?]+@[^\s@<>?]+\.[^\s@<>?]+$/.test(address) ? address : '';
+  }
+
+  static fromCache(value: Object): AppConfig {
+    const source = SnapshotJson.object(value, '公开应用配置');
+    const result = new AppConfig();
+    result.name = AppConfig.canonicalBrand(SnapshotJson.text(source, 'name').trim());
+    result.description = AppConfig.canonicalBrand(SnapshotJson.text(source, 'description').trim());
+    result.website = AppConfig.httpUrl(SnapshotJson.text(source, 'website'));
+    if (!result.name || result.name.length > 200 || /[\x00-\x1f\x7f]/.test(result.name) ||
+      !result.description || result.description.length > 20000 || !result.website) { throw new Error('公开应用配置无效'); }
+    result.logo = AppConfig.httpUrl(SnapshotJson.text(source, 'logo'));
+    result.mail = AppConfig.mailAddress(SnapshotJson.text(source, 'mail'));
+    result.links = AppConfig.linkArray(source['links'], 20);
+    result.partners = AppConfig.linkArray(source['partners'], 30);
+    result.notices = SnapshotJson.array(source['notices'], '应用声明').slice(0, 4).map((item: Object): string => {
+      if (typeof item !== 'string' || (item as string).length > 2000) { throw new Error('应用声明无效'); }
+      return (item as string).trim();
+    }).filter((item: string): boolean => !!item);
+    return result;
+  }
+
+  static linkArray(value: Object | undefined, limit: number): AppLink[] {
+    return SnapshotJson.array(value, '应用链接').slice(0, limit).map((item: Object): AppLink => {
+      const source = SnapshotJson.object(item, '应用链接');
+      const result = new AppLink(); result.name = SnapshotJson.text(source, 'name').trim();
+      if (!result.name || result.name.length > 200 || /[\x00-\x1f\x7f]/.test(result.name)) { throw new Error('应用链接名称无效'); }
+      result.url = AppConfig.httpUrl(SnapshotJson.text(source, 'url'));
+      return result;
+    });
+  }
+}
+
+export class CloudError extends Error {
+  code: number;
+  cloudUpdatedAt: number;
+  constructor(message: string, code: number = 0, cloudUpdatedAt: number = 0) {
+    super(message);
+    this.code = code;
+    this.cloudUpdatedAt = cloudUpdatedAt;
+  }
+}
+
+/** Stateless transport. The caller checks the captured account again before applying results. */
+export class CloudService {
+  private readonly base: string = AppEnvironment.API_BASE;
+
+  async login(name: string, password: string): Promise<AuthSession> {
+    const submittedName = name.trim();
+    if (!submittedName || !password) { throw new Error('请输入用户名和密码'); }
+    const params: Record<string, Object> = { 'name': submittedName, 'password': password, 'app': 'timetable' };
+    const fields: Record<string, string> = { 'params': JSON.stringify(params) };
+    return this.loginSession(await this.request('typechoUsers/userLogin', fields), submittedName);
+  }
+
+  async sendSmsCode(phone: string): Promise<void> {
+    const fields: Record<string, string> = { 'phone': this.phone(phone) };
+    await this.request('sms/sendCode', fields);
+  }
+
+  async loginWithSms(phone: string, code: string): Promise<AuthSession> {
+    if (!/^[0-9]{6}$/.test(code)) { throw new Error('请输入六位短信验证码'); }
+    const fields: Record<string, string> = { 'phone': this.phone(phone), 'code': code, 'app': 'timetable' };
+    return this.loginSession(await this.request('typechoUsers/phoneLogin', fields), '云枢账号');
+  }
+
+  async backup(data: AppData, session: AuthSession, expectedVersion?: number): Promise<number> {
+    const token = this.sessionToken(session);
+    const params = SnapshotCodec.encode(data);
+    const version = SnapshotJson.integer(expectedVersion === undefined ? data.settings.cloudUpdatedAt : expectedVersion,
+      '云端版本', expectedVersion === undefined ? 0 : 1, Number.MAX_SAFE_INTEGER);
+    const fields: Record<string, string> = { 'params': params, 'baseUpdatedAt': version.toString() };
+    const body = await this.request('timetable/sync', fields, token);
+    const updated = this.updatedAt(body);
+    if (updated <= 0) { throw new CloudError('备份响应缺少有效云端版本，请先恢复云端课表确认状态'); }
+    return updated;
+  }
+
+  async logout(session: AuthSession): Promise<void> {
+    if (!session.token) { return; }
+    try { await this.request('typechoUsers/signOut', { 'token': session.token }, session.token); }
+    catch (error) {
+      if (!(error instanceof CloudError) || (error as CloudError).code !== 401) { throw error as Error; }
+    }
+  }
+
+  async restore(session: AuthSession): Promise<AppData> {
+    const body = await this.request('timetable/get', undefined, this.sessionToken(session));
+    const result = SnapshotCodec.decode(this.snapshotText(body, '云端暂无课表备份'));
+    const updated = this.updatedAt(body);
+    if (updated <= 0) { throw new CloudError('云端备份缺少有效版本，不能安全恢复并继续同步'); }
+    result.settings.cloudUpdatedAt = updated;
+    return result;
+  }
+
+  async classmatesCount(courseName: string, sectionLabel: string, teacher: string, session: AuthSession): Promise<string> {
+    const token = this.sessionToken(session);
+    this.checkCapturedSession(session);
+    const name = courseName.trim();
+    if (!name || name.length > 200) { throw new CloudError('课程名称须为 1–200 字'); }
+    // Match Android CourseInfoSheet: 第1节 or 第1-2节, with an ASCII hyphen.
+    if (!/^第[1-9]\d*(?:-[1-9]\d*)?节$/.test(sectionLabel)) { throw new CloudError('课程节次标签无效'); }
+    const path = `timetable/classmates?courseName=${encodeURIComponent(name)}&sectionLabel=${encodeURIComponent(sectionLabel)}&teacher=${encodeURIComponent(teacher.trim())}`;
+    const body = await this.request(path, undefined, token);
+    this.checkCapturedSession(session);
+    const data = SnapshotJson.object(body['data'], '共同上课人数响应');
+    const countText = SnapshotJson.text(data, 'countText').trim();
+    const count = this.apiInteger(data['count'], '共同上课人数');
+    if (!SnapshotJson.has(data, 'fuzzy')) {
+      if (count < 0 || countText.length > 100 || /[\x00-\x1f\x7f]/.test(countText) || (count > 0 && !countText)) {
+        throw new CloudError('共同上课人数响应无效，请稍后重试');
+      }
+      return countText;
+    }
+    const fuzzy = SnapshotJson.flag(data, 'fuzzy', false);
+    // Require the actual server's privacy contract. Never turn a missing label
+    // or the masked count=0 into a fabricated exact count on the client.
+    if (!SnapshotJson.has(data, 'fuzzy') || (fuzzy ? count !== 0 || countText !== '少于3人' : count < 3 || countText !== `${count}位同学`)) {
+      throw new CloudError('共同上课人数响应未包含有效的隐私保护结果，请稍后重试');
+    }
+    return countText;
+  }
+
+  async fetchPartnerRelation(session: AuthSession): Promise<PartnerRelation | undefined> {
+    const token = this.sessionToken(session);
+    const body = await this.request('userRelation/myRelation', undefined, token);
+    this.checkCapturedSession(session);
+    if (!SnapshotJson.has(body, 'data') || body['data'] === null || body['data'] === undefined) { return undefined; }
+    const data = SnapshotJson.object(body['data'], '伙伴关系响应');
+    const hasRelation = SnapshotJson.has(data, 'hasRelation') ?
+      this.apiBoolean(data['hasRelation'], '伙伴关系状态') : false;
+    if (!hasRelation) { return undefined; }
+    const rawRelation = SnapshotJson.object(data['relation'], '伙伴关系');
+    const result = new PartnerRelation();
+    result.hasRelation = true;
+    result.partnerUid = SnapshotJson.has(rawRelation, 'partnerUid') ?
+      this.apiInteger(rawRelation['partnerUid'], '伙伴用户编号') : 0;
+    result.relationType = SnapshotJson.text(rawRelation, 'relationType').trim();
+    result.customLabel = SnapshotJson.text(rawRelation, 'customLabel').trim();
+    if (result.relationType.length > 40 || result.customLabel.length > 60 ||
+      /[\x00-\x1f\x7f]/.test(result.relationType + result.customLabel)) {
+      throw new CloudError('伙伴关系资料格式无效');
+    }
+    if (SnapshotJson.has(rawRelation, 'shareConfig')) {
+      const share = SnapshotJson.object(rawRelation['shareConfig'], '伙伴共享设置');
+      if (SnapshotJson.has(share, 'timetable')) {
+        result.shareTimetable = this.apiBoolean(share['timetable'], '伙伴课表共享状态');
+      }
+    }
+    return result;
+  }
+
+  async createShare(data: AppData, hideRemarks: boolean, week: number = currentWeek(data.settings), onlyCurrentWeek: boolean = false): Promise<string> {
+    const session = AppStore.shared().auth();
+    const token = this.sessionToken(session);
+    const fields: Record<string, string> = { 'params': SnapshotCodec.share(data, week, onlyCurrentWeek, hideRemarks) };
+    const body = await this.request('timetable/shareCode', fields, token);
+    this.checkCapturedSession(session);
+    const value = SnapshotJson.object(body['data'], '分享响应');
+    const code = SnapshotJson.text(value, 'shareCode').trim().toUpperCase();
+    if (!/^[A-Z0-9]{6}$/.test(code)) { throw new CloudError('服务器返回的分享口令无效'); }
+    return code;
+  }
+
+  async importShare(code: string): Promise<AppData> {
+    const normalized = ShareCode.validate(code);
+    const session = AppStore.shared().auth();
+    const token = this.sessionToken(session);
+    const body = await this.request(`timetable/importCode?shareCode=${encodeURIComponent(normalized)}`, undefined, token);
+    this.checkCapturedSession(session);
+    const result = SnapshotCodec.decode(this.snapshotText(body, '口令无效或已过期'));
+    result.settings.cloudUpdatedAt = 0;
+    return result;
+  }
+
+  async parseEdu(html: string, schoolId: string, session: AuthSession): Promise<AppData> {
+    const token = this.sessionToken(session);
+    if (!html.trim()) { throw new Error('教务页面为空，请打开当前学期课表后重试'); }
+    if (html.length > 2 * 1024 * 1024) { throw new Error('教务页面超过服务端 2 MB 字符上限，请仅提交当前学期课表页面'); }
+    SnapshotJson.checkSize(html);
+    if (!/^[A-Za-z0-9_-]{1,100}$/.test(schoolId)) { throw new Error('教务学校标识无效'); }
+    const result = AppStore.shared().snapshot();
+    const fields: Record<string, string> = { 'token': token, 'schoolId': schoolId, 'html': html };
+    const body = await this.request('timetable/parseEdu', fields, token);
+    const payload = SnapshotJson.object(body['data'], '教务解析结果');
+    const entries = SnapshotJson.array(payload['courses'], '教务课程');
+    return EduCourseCodec.courses(entries, result);
+  }
+
+  async partnerTimetable(session: AuthSession): Promise<AppData> {
+    const token = this.sessionToken(session);
+    const body = await this.request('userRelation/partnerTimetable', undefined, token);
+    this.checkCapturedSession(session);
+    const result = SnapshotCodec.decode(this.snapshotText(body, '对方暂无共享课表'));
+    result.settings.cloudUpdatedAt = 0;
+    return result;
+  }
+
+  /** Caller supplies only visible timetable text and checks the captured session before applying. */
+  async parseEduAi(text: string, session: AuthSession): Promise<AppData> {
+    const token = this.sessionToken(session);
+    AiCourseCodec.validateInput(text);
+    const base = AppStore.shared().snapshot();
+    const fields: Record<string, string> = { 'token': token, 'scene': 'timetable', 'context': text };
+    const body = await this.request('gpt/aiSuggest', fields, token);
+    return AiCourseCodec.decodeResponse(body, base);
+  }
+
+  async fetchExams(session: AuthSession): Promise<Exam[]> {
+    const body = await this.request('exam/myExams', undefined, this.sessionToken(session));
+    const data = SnapshotJson.object(body['data'], '教务考试响应');
+    // Missing/malformed list must not become an empty success that clears saved exams.
+    return SnapshotJson.array(data['list'], '教务考试列表').map((item: Object, index: number): Exam => {
+      const entry = SnapshotJson.object(item, `第${index + 1}条考试`);
+      const exam = new Exam();
+      exam.id = index + 1;
+      exam.source = 'edu';
+      exam.courseName = SnapshotJson.text(entry, 'courseName');
+      if (!exam.courseName.trim()) { throw new Error(`第${index + 1}条考试缺少课程名称，原有考试未更新`); }
+      exam.examType = SnapshotJson.text(entry, 'examType');
+      exam.examDate = SnapshotJson.text(entry, 'examDate');
+      if (exam.examDate) { localDate(exam.examDate); }
+      exam.startTime = SnapshotJson.text(entry, 'startTime');
+      exam.endTime = SnapshotJson.text(entry, 'endTime');
+      if (exam.startTime) { exam.startTime = SnapshotJson.time(exam.startTime); }
+      if (exam.endTime) { exam.endTime = SnapshotJson.time(exam.endTime); }
+      if (exam.startTime && exam.endTime && exam.endTime <= exam.startTime) { throw new Error('教务考试时间顺序无效，原有考试未更新'); }
+      exam.room = SnapshotJson.text(entry, 'roomCampus') + SnapshotJson.text(entry, 'roomBuilding') + SnapshotJson.text(entry, 'roomName');
+      exam.remark = SnapshotJson.text(entry, 'remark');
+      return exam;
+    });
+  }
+
+  async fetchAppConfig(): Promise<AppConfig> {
+    // Public request intentionally has no session or authorization headers.
+    const body = await this.request('system/app?key=ebBPeQnm');
+    const data = SnapshotJson.object(body['data'], '应用配置');
+    if (SnapshotJson.text(data, 'keyKey') !== 'ebBPeQnm') { throw new CloudError('应用配置身份不匹配'); }
+    const result = new AppConfig();
+    const name = AppConfig.canonicalBrand(SnapshotJson.text(data, 'name').trim());
+    if (!name || name.length > 200 || /[\x00-\x1f\x7f]/.test(name)) { throw new CloudError('应用配置名称无效'); }
+    result.name = name;
+    result.description = AppConfig.canonicalBrand(SnapshotJson.text(data, 'description').trim() || `${name}帮助你管理课程与考试，支持教务导入、课表分享、云端备份与恢复。`);
+    if (result.description.length > 20000) { throw new CloudError('应用配置描述过长'); }
+    let website = SnapshotJson.text(data, 'website').trim();
+    if (!website && ['1', 'true'].includes(String(data['aboutYunshuWebsiteShow']))) {
+      website = SnapshotJson.text(data, 'aboutYunshuWebsite').trim();
+    }
+    if (website) {
+      const parsed = new url.URL(website);
+      if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || !parsed.hostname) {
+        throw new CloudError('应用配置网站地址无效');
+      }
+      result.website = parsed.toString();
+    }
+    result.logo = AppConfig.httpUrl(SnapshotJson.text(data, 'logo'));
+    result.mail = AppConfig.mailAddress(SnapshotJson.text(data, 'mail'));
+    const shown = (key: string): boolean => ['1', 'true'].includes(String(data[key]));
+    const nested = (key: string): Object | undefined => {
+      const value = data[key];
+      if (typeof value !== 'string') { return value; }
+      if (!(value as string).trim() || (value as string).length > 100000) { return undefined; }
+      try { return JSON.parse(value as string) as Object; } catch (_) { return undefined; }
+    };
+    const addLink = (name: string, address: string): void => {
+      const target = AppConfig.httpUrl(address);
+      if (!target || target === result.website || result.links.some((link: AppLink): boolean => link.url === target)) { return; }
+      const link = new AppLink(); link.name = name; link.url = target; result.links.push(link);
+    };
+    if (shown('aboutYunshuWebsiteShow')) { addLink('云枢官网', SnapshotJson.text(data, 'aboutYunshuWebsite')); }
+    if (shown('aboutSchoolWebsiteShow')) { addLink('学校官网', SnapshotJson.text(data, 'aboutSchoolWebsite')); }
+    const social = nested('aboutSocialLinks');
+    if (social && typeof social === 'object' && !Array.isArray(social)) {
+      const entries = social as Record<string, Object>;
+      const labels: Record<string, string> = { 'bilibili': '哔哩哔哩', 'douyin': '抖音', 'weibo': '微博', 'qq': 'QQ群' };
+      Object.keys(entries).slice(0, 20).forEach((key: string): void => {
+        const value = entries[key];
+        if (!value || typeof value !== 'object' || Array.isArray(value)) { return; }
+        const item = value as Record<string, Object>;
+        if (['1', 'true'].includes(String(item['show'])) && key.length <= 80 && !/[\x00-\x1f\x7f]/.test(key)) {
+          addLink(labels[key] || key, SnapshotJson.text(item, 'url'));
+        }
+      });
+    }
+    const partners = nested('aboutPartners');
+    if (Array.isArray(partners)) {
+      for (const value of (partners as Object[]).slice(0, 30)) {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) { continue; }
+        const item = value as Record<string, Object>;
+        const name = typeof item['name'] === 'string' ? (item['name'] as string).trim() : '';
+        if (!name || name.length > 200 || /[\x00-\x1f\x7f]/.test(name)) { continue; }
+        const link = new AppLink(); link.name = name;
+        link.url = typeof item['url'] === 'string' ? AppConfig.httpUrl(item['url'] as string) : '';
+        result.partners.push(link);
+      }
+    }
+    for (const key of ['aboutRecordNumber', 'aboutPoliceRecordNumber', 'aboutAlgorithmRecordNumber', 'aboutCopyright']) {
+      if (!shown(`${key}Show`)) { continue; }
+      const notice = SnapshotJson.text(data, key).trim();
+      if (notice && notice.length <= 2000) { result.notices.push(notice); }
+    }
+    return result;
+  }
+
+  private phone(value: string): string {
+    const digits = value.replace(/\s/g, '').replace(/^\+86/, '');
+    if (!/^1[3-9][0-9]{9}$/.test(digits)) { throw new Error('请输入正确的中国大陆手机号'); }
+    return `+86${digits}`;
+  }
+
+  private sessionToken(session: AuthSession): string {
+    if (!session.token.trim() || !Number.isSafeInteger(session.uid) || session.uid <= 0) { throw new CloudError('请先登录', 401); }
+    if (/[\r\n]/.test(session.token)) { throw new CloudError('登录凭据格式异常，请重新登录', 401); }
+    return session.token;
+  }
+
+  private checkCapturedSession(session: AuthSession): void {
+    const current = AppStore.shared().auth();
+    if (session.uid !== current.uid || session.token !== current.token) {
+      throw new CloudError('登录状态已变化，请重新操作');
+    }
+  }
+
+  private loginSession(body: Record<string, Object>, fallbackName: string): AuthSession {
+    const data = SnapshotJson.object(body['data'], '登录响应');
+    const user = SnapshotJson.has(data, 'userInfo') ? SnapshotJson.object(data['userInfo'], '用户信息') : {} as Record<string, Object>;
+    const result = new AuthSession();
+    result.token = SnapshotJson.text(data, 'token') || SnapshotJson.text(user, 'token');
+    const uid = SnapshotJson.has(data, 'uid') ? data['uid'] : user['uid'];
+    result.uid = this.apiInteger(uid, '用户编号', 1);
+    result.name = SnapshotJson.text(data, 'name') || SnapshotJson.text(user, 'name') || fallbackName;
+    this.sessionToken(result);
+    return result;
+  }
+
+  private apiInteger(value: Object | undefined, field: string, min: number = 0): number {
+    if (typeof value === 'string' && /^\d+$/.test(value as string)) {
+      return SnapshotJson.integer(Number(value), field, min, Number.MAX_SAFE_INTEGER);
+    }
+    return SnapshotJson.integer(value, field, min, Number.MAX_SAFE_INTEGER);
+  }
+
+  private apiBoolean(value: Object | undefined, field: string): boolean {
+    if (typeof value === 'boolean') { return value as boolean; }
+    if (value === 'true' || value === '1') { return true; }
+    if (value === 'false' || value === '0') { return false; }
+    throw new CloudError(`${field}无效`);
+  }
+
+  private updatedAt(body: Record<string, Object>): number {
+    if (SnapshotJson.has(body, 'updatedAt')) {
+      const updated = this.apiInteger(body['updatedAt'], '云端版本');
+      if (updated > 0) { return updated; }
+    }
+    if (typeof body['data'] === 'object' && body['data'] !== null && !Array.isArray(body['data'])) {
+      const data = SnapshotJson.object(body['data'], '云端响应');
+      if (SnapshotJson.has(data, 'updated')) { return this.apiInteger(data['updated'], '云端版本'); }
+    }
+    return 0;
+  }
+
+  private snapshotText(body: Record<string, Object>, emptyMessage: string): string {
+    const value = body['data'];
+    if (typeof value === 'string' && (value as string).trim()) { return value as string; }
+    if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      const data = SnapshotJson.object(value, '云端课表');
+      const nested = data['data'];
+      if (typeof nested === 'string' && (nested as string).trim()) { return nested as string; }
+      if (nested !== null && typeof nested === 'object' && !Array.isArray(nested)) { return JSON.stringify(nested); }
+      const partner = data['timetableData'];
+      if (typeof partner === 'string' && (partner as string).trim()) { return partner as string; }
+      if (partner !== null && typeof partner === 'object' && !Array.isArray(partner)) { return JSON.stringify(partner); }
+      if (SnapshotJson.has(data, 'allTimetables') || SnapshotJson.has(data, 'timetable') || SnapshotJson.has(data, 'schemaVersion')) {
+        return JSON.stringify(data);
+      }
+    }
+    throw new CloudError(emptyMessage);
+  }
+
+  private async request(path: string, fields?: Record<string, string>, token: string = ''): Promise<Record<string, Object>> {
+    const request = http.createHttp();
+    const headers: Record<string, string> = { 'Accept': 'application/json' };
+    if (token) { headers['token'] = token; headers['Authorization'] = `Bearer ${token}`; }
+    const options: http.HttpRequestOptions = {
+      method: fields ? http.RequestMethod.POST : http.RequestMethod.GET,
+      header: headers, expectDataType: http.HttpDataType.STRING, usingCache: false,
+      connectTimeout: path.startsWith('system/app?') ? 10000 : 15000,
+      readTimeout: path === 'gpt/aiSuggest' && fields && fields['scene'] === 'timetable' ? 120000 :
+        (path.startsWith('system/app?') ? 15000 : 30000),
+      // The envelope escapes the inner JSON; permit envelope overhead, then check
+      // the extracted snapshot against its own stricter 4 MB limit.
+      maxLimit: SnapshotJson.MAX_BYTES * 2
+    };
+    if (fields) {
+      headers['Content-Type'] = 'application/x-www-form-urlencoded';
+      options.extraData = Object.keys(fields).map((key: string): string => `${encodeURIComponent(key)}=${encodeURIComponent(fields[key])}`).join('&');
+    }
+    try {
+      let response: http.HttpResponse;
+      try { response = await request.request(this.base + path, options); }
+      catch (_) { throw new CloudError('网络连接失败或超时，请检查网络后重试'); }
+      if (response.responseCode === 409) { throw new CloudError('云端课表已被其他设备更新（409），本次备份未覆盖云端，请先恢复并确认云端内容', 409); }
+      if (response.responseCode === 401) {
+        if (path === 'typechoUsers/signOut') { throw new CloudError('退出未确认，请稍后重试'); }
+        throw new CloudError('登录已失效，请重新登录', 401);
+      }
+      if (response.responseCode < 200 || response.responseCode >= 300) {
+        let message = `网络服务请求失败（HTTP ${response.responseCode}），请稍后重试`;
+        if (typeof response.result === 'string' && (response.result as string).length <= 65536) {
+          try {
+            const failure = SnapshotJson.object(JSON.parse(response.result as string) as Object, '服务器响应');
+            message = SnapshotJson.text(failure, 'msg', message);
+          } catch (_) { /* 网关非 JSON 错误保留 HTTP 提示。 */ }
+        }
+        throw new CloudError(message, response.responseCode);
+      }
+      if (typeof response.result !== 'string') { throw new CloudError('服务器未返回有效 JSON 文本'); }
+      const text = response.result as string;
+      if (text.length > SnapshotJson.MAX_BYTES * 2) { throw new CloudError('服务器响应过大'); }
+      let parsed: Object;
+      try { parsed = JSON.parse(text) as Object; } catch (_) { throw new CloudError('服务器返回的 JSON 无效'); }
+      const body = SnapshotJson.object(parsed, '服务器响应');
+      const code = this.apiInteger(body['code'], '响应代码');
+      const message = SnapshotJson.text(body, 'msg', '请求失败，请稍后重试');
+      if (code === 409) {
+        const version = SnapshotJson.has(body, 'cloudUpdatedAt') ? this.apiInteger(body['cloudUpdatedAt'], '云端版本') : 0;
+        throw new CloudError('云端课表已被其他设备更新（409），本次备份未覆盖云端，请先恢复并确认云端内容', 409, version);
+      }
+      const expired = ['用户未登录或Token验证失败', '登录状态已失效，请重新登录', '登录已过期，请重新登录', '登录已失效，请重新登录'];
+      if (token && (code === 0 || code === 401) && expired.includes(message)) {
+        throw new CloudError('登录已失效，请重新登录', 401);
+      }
+      if (code !== 1) { throw new CloudError(message || '请求失败，请稍后重试', code === 401 ? 403 : code); }
+      return body;
+    } finally {
+      request.destroy();
+    }
+  }
+}

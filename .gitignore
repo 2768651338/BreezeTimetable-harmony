@@ -1,0 +1,16 @@
+.idea/
+.hvigor/
+.local/
+**/.preview/
+oh_modules/
+**/build/
+**/oh_modules/
+local.properties
+work/
+output/
+*.p12
+*.cer
+*.p7b
+*.keystore
+build-profile.local.json5
+*.log

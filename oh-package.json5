@@ -1,0 +1,10 @@
+{
+  "modelVersion": "6.0.2",
+  "name": "yunshu-time-harmony",
+  "version": "1.0.0",
+  "description": "晚风课表 HarmonyOS 原生应用",
+  "dependencies": {},
+  "devDependencies": {
+    "@ohos/hypium": "1.0.18"
+  }
+}

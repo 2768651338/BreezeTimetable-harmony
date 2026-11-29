@@ -1,0 +1,387 @@
+import { webview } from '@kit.ArkWeb';
+import { common, ConfigurationConstant } from '@kit.AbilityKit';
+import { url, util } from '@kit.ArkTS';
+import { AppData, Course, cloneData } from '../model/Models';
+import { AppStore } from '../services/AppStore';
+import { CloudService } from '../services/CloudService';
+import { EDU_SCHOOLS, EduSchool } from '../services/EduSchools';
+import { EduCourseCodec } from '../services/EduCourseCodec';
+import { GlassTheme, GlassBackground, GlassMaterial, GlassButton, GlassInput } from '../components/GlassTheme';
+
+// 使用浏览器 DOM 选择可见课表；不采集输入框、密码、脚本或登录表单。
+const COLLECT_TABLES: string = `(function(){
+  function visible(node){
+    if(!node||!node.getClientRects().length)return false;
+    for(var current=node;current;current=current.parentElement){
+      var style=node.ownerDocument.defaultView.getComputedStyle(current);
+      if(current.hidden||style.display==='none'||style.visibility==='hidden'||style.visibility==='collapse'||Number(style.opacity)===0)return false;
+    }
+    return true;
+  }
+  var docs=[];
+  var visited=new Set();
+  function visibleDocument(doc){
+    for(var current=doc;current!==document;){
+      var frame=current.defaultView&&current.defaultView.frameElement;
+      if(!frame||!visible(frame))return false;
+      current=frame.ownerDocument;
+    }
+    return true;
+  }
+  function visitDocument(doc,depth){
+    if(!doc||depth>8||visited.has(doc)||!visibleDocument(doc))return;
+    visited.add(doc);
+    docs.push(doc);
+    if(depth===8)return;
+    var frames=doc.querySelectorAll('iframe,frame');
+    for(var i=0;i<frames.length;i++){
+      if(!visible(frames[i]))continue;
+      try{var child=frames[i].contentDocument;if(child)visitDocument(child,depth+1);}catch(e){}
+    }
+  }
+  visitDocument(document,0);
+  var selected=null;
+  for(var d=0;d<docs.length;d++){
+    var passwords=docs[d].querySelectorAll('input[type=password]');
+    for(var p=0;p<passwords.length;p++){if(visible(passwords[p]))throw new Error('请先完成教务登录，再进入课表查询页面');}
+    var known=docs[d].querySelectorAll('table.qz-weeklyTable,table#kbtable');
+    for(var k=0;k<known.length;k++){if(visible(known[k])){selected=known[k];break;}}
+    if(selected)break;
+  }
+  if(!selected){
+    for(var d=0;d<docs.length;d++){
+      var tables=docs[d].querySelectorAll('table');
+      for(var t=0;t<tables.length;t++){
+        var table=tables[t];
+        if(!visible(table)||table.rows.length<2)continue;
+        var weekdays=new Set();
+        for(var r=0;r<Math.min(4,table.rows.length);r++){
+          var cells=table.rows[r].cells;
+          for(var c=0;c<cells.length;c++){
+            var label=(cells[c].innerText||'').trim();
+            var day=/^(?:星期|周)?([一二三四五六日天])(?:\\s|$|[0-9])/.exec(label);
+            if(day)weekdays.add(day[1]==='天'?'日':day[1]);
+          }
+        }
+        if(weekdays.size>=5&&(!selected||table.rows.length>selected.rows.length))selected=table;
+      }
+    }
+  }
+  if(!selected)throw new Error('未找到可读取的课表，请先完成登录并进入课表查询页面');
+  var copy=selected.cloneNode(true);
+  var originals=selected.querySelectorAll('*');
+  var clones=copy.querySelectorAll('*');
+  for(var e=0;e<originals.length;e++){
+    var style=originals[e].ownerDocument.defaultView.getComputedStyle(originals[e]);
+    if(originals[e].hidden||style.display==='none'||style.visibility==='hidden'||style.visibility==='collapse'||Number(style.opacity)===0){if(clones[e].parentNode)clones[e].remove();}
+  }
+  var privateNodes=copy.querySelectorAll('script,style,input,textarea,select,button,form,iframe,frame,object,embed,img');
+  for(var p=0;p<privateNodes.length;p++)privateNodes[p].remove();
+  var nodes=[copy].concat(Array.from(copy.querySelectorAll('*')));
+  for(var n=0;n<nodes.length;n++){
+    var attrs=Array.from(nodes[n].attributes);
+    for(var a=0;a<attrs.length;a++){
+      if(!['rowspan','colspan','class','id','title'].includes(attrs[a].name))nodes[n].removeAttribute(attrs[a].name);
+    }
+  }
+  var html=copy.outerHTML;
+  if(html.length>1000000)throw new Error('页面内容过大，请进入单独的课表查询页面');
+  // ArkWeb runJavaScript serializes returned strings as JSON for native.
+  return html;
+})()`;
+
+const COLLECT_AI_TEXT: string = `(function(){
+  function visible(node){
+    if(!node||!node.isConnected||!node.getClientRects().length)return false;
+    for(var current=node;current;current=current.parentElement){
+      var style=node.ownerDocument.defaultView.getComputedStyle(current);
+      if(current.hidden||style.display==='none'||style.visibility==='hidden'||style.visibility==='collapse'||Number(style.opacity)===0)return false;
+    }
+    return true;
+  }
+  var docs=[];
+  var visited=new Set();
+  function visibleDocument(doc){
+    for(var current=doc;current!==document;){
+      var frame=current.defaultView&&current.defaultView.frameElement;
+      if(!frame||!visible(frame))return false;
+      current=frame.ownerDocument;
+    }
+    return true;
+  }
+  function visitDocument(doc,depth){
+    if(!doc||depth>8||visited.has(doc)||!visibleDocument(doc))return;
+    visited.add(doc);
+    docs.push(doc);
+    if(depth===8)return;
+    var frames=doc.querySelectorAll('iframe,frame');
+    for(var i=0;i<frames.length;i++){
+      if(!visible(frames[i]))continue;
+      try{var child=frames[i].contentDocument;if(child)visitDocument(child,depth+1);}catch(e){}
+    }
+  }
+  visitDocument(document,0);
+  var text='';
+  for(var d=0;d<docs.length;d++){
+    var password=docs[d].querySelectorAll('input[type=password]');
+    for(var p=0;p<password.length;p++){if(visible(password[p]))throw new Error('请先完成教务登录，再进入课表查询页面');}
+    var tables=docs[d].querySelectorAll('table');
+    for(var t=0;t<tables.length;t++){
+      if(visible(tables[t])){
+        var candidate=(tables[t].innerText||'').trim();
+        if(candidate.length>text.length)text=candidate;
+      }
+    }
+  }
+  if(!text){
+    for(var d=0;d<docs.length;d++){
+      var body=docs[d].body;
+      var candidate=body?(body.innerText||'').trim():'';
+      if(candidate.length>text.length)text=candidate;
+    }
+  }
+  if(!text)throw new Error('当前页面没有可读取的课表文字');
+  if(text.length>65536||new TextEncoder().encode(text).byteLength>65536)throw new Error('页面文字超过64 KiB，请进入单独的当前学期课表页');
+  return text;
+})()`;
+
+@Entry
+@Component
+struct EduImport {
+  @State dark: boolean = false;
+  @StorageLink('systemDark') @Watch('systemThemeChanged') systemDark: boolean = false;
+  @State loaded: boolean = false;
+  @State busy: boolean = false;
+  @State message: string = '登录教务后，打开「培养服务 → 我的课表 → 学期理论课表」，再解析课表。';
+  @State preview: AppData | undefined = undefined;
+  @State previewNotices: string[] = [];
+  @State aiMode: boolean = false;
+  @State schoolIndex: number = 0;
+  @State address: string = 'https://jw.gxstnu.edu.cn/jsxsd/';
+  @State addressEditing: boolean = false;
+  @State sourceUrl: string = 'https://jw.gxstnu.edu.cn/jsxsd/';
+  @State pageHost: string = 'jw.gxstnu.edu.cn';
+  private controller: webview.WebviewController = new webview.WebviewController();
+  private controllerAttached: boolean = false;
+  private pendingAddress: string = '';
+  private cloud: CloudService = new CloudService();
+  private generation: number = 0;
+
+  aboutToAppear(): void {
+    const host = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    // Official ArkWeb inspection is available only for an actual Debug HAP.
+    // Release keeps the debugger closed; no credentials are collected here.
+    webview.WebviewController.setWebDebuggingAccess(host?.applicationInfo.debug === true);
+    this.shellTheme();
+  }
+
+  onPageShow(): void { this.shellTheme(); }
+
+  private shellTheme(): void {
+    const mode = AppStore.shared().snapshot().settings.themeMode;
+    const host = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    const systemIsDark = host ? host.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK : this.systemDark;
+    this.dark = mode === 'dark' || (mode === 'system' && systemIsDark);
+  }
+
+  private systemThemeChanged(): void {
+    const mode = AppStore.shared().snapshot().settings.themeMode;
+    this.dark = mode === 'dark' || (mode === 'system' && this.systemDark);
+  }
+
+  private bg(): string { return GlassTheme.background(this.dark); }
+  private surface(): string { return GlassTheme.surface(this.dark); }
+  private ink(): string { return GlassTheme.ink(this.dark); }
+  private muted(): string { return GlassTheme.muted(this.dark); }
+  private accent(): string { return GlassTheme.accent(this.dark); }
+  private buttonInk(): string { return this.dark ? '#282335' : '#FFFFFF'; }
+
+  aboutToDisappear(): void { this.generation += 1; }
+
+  onBackPress(): boolean {
+    if (this.busy) { this.message = '正在处理课表，请等待当前操作完成后返回'; return true; }
+    if (this.preview) { this.dismissPreview(); return true; }
+    return false;
+  }
+
+  private dismissPreview(): void {
+    if (this.busy) { return; }
+    this.preview = undefined;
+    this.previewNotices = [];
+    this.message = '已取消预览，可继续浏览或重新解析当前学校课表。';
+  }
+
+  private selectSchool(index: number): void {
+    if (this.busy || !Number.isInteger(index) || index < 0 || index >= EDU_SCHOOLS.length) { return; }
+    this.schoolIndex = index;
+    this.aiMode = false;
+    this.address = EDU_SCHOOLS[index].entryUrl;
+    this.loadAddress();
+  }
+
+  private async guatScript(): Promise<string> {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!context) { throw new Error('无法读取学校解析器，请返回后重试'); }
+    const source = await context.resourceManager.getRawFileContent('edu/guat.js');
+    const runner = await context.resourceManager.getRawFileContent('edu/guat-page.js');
+    const decoder = util.TextDecoder.create('utf-8', { fatal: true });
+    return `(function(){\n${decoder.decodeToString(source)}\n${decoder.decodeToString(runner)}\nreturn collectGuatPage();\n})()`;
+  }
+
+  private loadPendingAddress(): void {
+    if (!this.controllerAttached || !this.pendingAddress) { return; }
+    try {
+      this.controller.loadUrl(this.pendingAddress);
+      this.pendingAddress = '';
+    } catch (err) { this.loaded = false; this.message = (err as Error).message || '学校网页加载失败，请重新选择学校'; }
+  }
+
+  private loadAddress(): void {
+    if (this.busy) { return; }
+    try {
+      const target = new url.URL(this.address.trim());
+      if (target.protocol !== 'https:' || !target.hostname || target.username || target.password) { throw new Error('请输入不含账号密码的学校官方 HTTPS 教务网址'); }
+      this.sourceUrl = target.toString();
+      this.pageHost = target.hostname;
+      this.loaded = false;
+      this.preview = undefined;
+      this.previewNotices = [];
+      this.generation++;
+      this.message = this.aiMode ? '完成学校登录后，进入当前学期课表查询页面。' :
+        EDU_SCHOOLS[this.schoolIndex].guide;
+      // Web's constructor src is not a navigation command for an attached controller.
+      // Keep the existing browser/session and explicitly navigate the real Web component.
+      this.pendingAddress = this.sourceUrl;
+      this.loadPendingAddress();
+    } catch (err) { this.message = (err as Error).message; }
+  }
+
+  private async parse(): Promise<void> {
+    if (this.busy) { return; }
+    const session = AppStore.shared().auth();
+    const school: EduSchool = EDU_SCHOOLS[this.schoolIndex];
+    const local = !this.aiMode && school.id === 'guat';
+    if (!local && !session.token) { this.message = '请先返回「设置 → 云枢账号」登录后再解析'; return; }
+    this.busy = true;
+    this.message = this.aiMode ? '正在读取课表文字并等待云端 AI 识别…' : '正在读取并解析当前页面的课表…';
+    const generation = this.generation;
+    try {
+      const location = new url.URL(this.controller.getUrl());
+      if (location.protocol !== 'https:' || location.username || location.password || (!this.aiMode && !school.allowsHost(location.hostname))) { throw new Error('请回到所选学校的官方 HTTPS 教务课表页面后再解析'); }
+      const script = local ? await this.guatScript() : (this.aiMode ? COLLECT_AI_TEXT : COLLECT_TABLES);
+      const raw = await this.controller.runJavaScript(script);
+      // Decode the single JSON envelope supplied by ArkWeb, without repairing
+      // or repeatedly decoding a quoted HTML/string payload.
+      const content = JSON.parse(raw) as string;
+      if (typeof content !== 'string' || !content.trim() || content.length > (this.aiMode ? 65536 : 1000000)) { throw new Error('页面未返回有效课表'); }
+      let result: AppData;
+      let notices: string[] = [];
+      if (local) {
+        const collected = EduCourseCodec.collectedPage(content, AppStore.shared().snapshot());
+        result = collected.data;
+        notices = collected.notices;
+      } else {
+        result = this.aiMode ? await this.cloud.parseEduAi(content, session) : await this.cloud.parseEdu(content, school.id, session);
+      }
+      if (generation !== this.generation) { throw new Error('页面已跳转，请在课表查询页重新解析'); }
+      if (!local && session.token !== AppStore.shared().auth().token) { throw new Error('登录状态已变化，请重新操作'); }
+      if (!result.courses.length) { throw new Error('未解析到课程，未修改本机课表'); }
+      this.preview = result;
+      this.previewNotices = notices;
+      this.message = `解析到 ${result.courses.length} ${local ? '条上课安排' : '门课程'}${this.aiMode ? '，AI 可能识别有误，请逐项核对' : ''}，确认后替换本机课表。`;
+    } catch (err) { this.message = (err as Error).message || '解析失败，请检查页面和网络后重试'; }
+    finally { this.busy = false; }
+  }
+
+  private async apply(): Promise<void> {
+    if (!this.preview || this.busy) { return; }
+    this.busy = true;
+    try {
+      const store = AppStore.shared();
+      const data = cloneData(this.preview);
+      data.exams = store.snapshot().exams;
+      data.settings.themeMode = store.snapshot().settings.themeMode;
+      data.settings.cloudUpdatedAt = 0;
+      await store.save(data);
+      this.getUIContext().getRouter().back();
+    } catch (err) { this.message = (err as Error).message; }
+    finally { this.busy = false; }
+  }
+
+  build() {
+    Stack() {
+    GlassBackground({ dark: this.dark })
+    Column({ space: 8 }) {
+      Row({ space: 8 }) {
+        Button('‹ 返回').backgroundColor(Color.Transparent).fontColor(this.accent()).fontWeight(this.dark ? 360 : 400).enabled(!this.busy).onClick((): void => { if (!this.onBackPress()) { this.getUIContext().getRouter().back(); } })
+        Text('教务导入').fontSize(21).fontWeight(this.dark ? 560 : 600, { enableVariableFontWeight: true }).fontColor(this.ink()).layoutWeight(1)
+        Button('解析课表').id('edu-parse').attributeModifier(new GlassButton(this.dark, true)).fontWeight(this.dark ? 360 : 400).enabled(this.loaded && !this.busy && !this.preview).onClick((): void => { this.parse(); })
+      }.width('100%').padding(12)
+      Row({ space: 10 }) {
+        Button('已适配教务').layoutWeight(1).enabled(!this.busy).attributeModifier(new GlassButton(this.dark, !this.aiMode)).fontWeight(this.dark ? 360 : 400)
+          .onClick((): void => { this.selectSchool(this.schoolIndex); })
+        Button('通用 AI 识别').id('edu-ai-mode').layoutWeight(1).enabled(!this.busy).attributeModifier(new GlassButton(this.dark, this.aiMode)).fontWeight(this.dark ? 360 : 400)
+          .onClick((): void => { this.aiMode = true; this.preview = undefined; this.previewNotices = []; this.generation++; this.message = '完成学校登录后，进入当前学期课表查询页面。'; })
+      }.padding({ left: 16, right: 16 }).width('100%')
+      if (!this.aiMode && !this.preview) {
+        Select(EDU_SCHOOLS.map((school: EduSchool): SelectOption => ({ value: school.name })))
+          .id('edu-school-select').selected(this.schoolIndex).value(EDU_SCHOOLS[this.schoolIndex].name)
+          .font({ size: 14, weight: this.dark ? 360 : 400 }).fontColor(this.ink())
+          .backgroundColor(this.surface()).borderRadius(12).enabled(!this.busy)
+          .width('90%').onSelect((index: number): void => { this.selectSchool(index); })
+      }
+      if (this.aiMode && !this.preview) {
+        Row({ space: 8 }) {
+          TextInput({ text: this.address, placeholder: '学校官方 HTTPS 教务网址' }).id('edu-address').layoutWeight(1).fontWeight(this.dark ? 360 : 400).fontFeature('"tnum" 1').attributeModifier(new GlassInput(this.dark, this.addressEditing)).enabled(!this.busy).onChange((value: string): void => { this.address = value; })
+            .onEditChange((editing: boolean): void => { this.addressEditing = editing; })
+            .onFocus((): void => { this.addressEditing = true; }).onBlur((): void => { this.addressEditing = false; })
+          Button('打开').id('edu-open-address').attributeModifier(new GlassButton(this.dark)).fontWeight(this.dark ? 360 : 400).enabled(!this.busy).onClick((): void => this.loadAddress())
+        }.padding({ left: 16, right: 16 }).width('100%')
+        Text('通用识别会将当前页可见课表文字交给云端 AI。请进入课表查询页，识别后核对课程和周次再导入。').fontSize(12).fontColor(this.muted()).fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true }).padding({ left: 20, right: 20 }).width('100%')
+      }
+      Text(this.aiMode ? `当前网站：${this.pageHost}` : `${EDU_SCHOOLS[this.schoolIndex].name} · ${this.pageHost}`).fontSize(13).fontColor(this.muted()).fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true }).fontFeature('"tnum" 1').width('100%').padding({ left: 20, right: 20 })
+      Text(this.message).id('edu-status').fontSize(13).fontColor(this.accent()).fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true }).fontFeature('"tnum" 1').width('100%').padding({ left: 20, right: 20, bottom: 8 })
+      if (this.busy) { LoadingProgress().height(30).width(30).color(this.accent()) }
+      // Keep the real browser and its school session alive behind the preview.
+      Stack() {
+        Web({ src: this.sourceUrl, controller: this.controller })
+          .javaScriptAccess(true).domStorageAccess(true)
+          .onControllerAttached((): void => { this.controllerAttached = true; this.loadPendingAddress(); })
+          .keyboardAvoidMode(WebKeyboardAvoidMode.RESIZE_VISUAL)
+          .userAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36')
+          .onPageBegin((): void => { this.loaded = false; this.generation += 1; })
+          .onPageEnd((event): void => {
+            if (event?.url !== this.controller.getUrl()) { return; }
+            try {
+              this.pageHost = new url.URL(this.controller.getUrl()).hostname;
+              this.loaded = this.aiMode || EDU_SCHOOLS[this.schoolIndex].allowsHost(this.pageHost);
+            } catch (_) { this.loaded = false; this.pageHost = '未知网站'; }
+          })
+          .onErrorReceive((): void => { this.message = '页面加载失败，请检查网络或返回重试'; })
+          .onSslErrorEventReceive((event): void => { event?.handler.handleCancel(); this.message = '教务网站证书校验失败，连接已中止'; })
+          .visibility(this.preview ? Visibility.Hidden : Visibility.Visible)
+          .accessibilityLevel(this.preview ? 'no-hide-descendants' : 'auto')
+          .enabled(!this.preview && !this.busy)
+          .width('100%').height('100%')
+      if (this.preview) {
+        Column({ space: 12 }) {
+          Text('已解析的课程').fontSize(20).fontWeight(this.dark ? 560 : 600, { enableVariableFontWeight: true }).fontColor(this.ink())
+          Scroll() {
+            Column({ space: 10 }) {
+              if (this.previewNotices.length) {
+                Text('以下安排未注明具体星期和节次，未纳入本次导入，请按学校通知单独安排：').fontSize(14).fontColor(this.accent()).fontWeight(this.dark ? 460 : 500, { enableVariableFontWeight: true }).width('100%')
+                ForEach(this.previewNotices, (notice: string) => { Text(notice).fontSize(14).fontColor(this.ink()).fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true }).width('100%') })
+              }
+              ForEach(this.preview.courses, (course: Course) => { Text(`${course.name} · 周${'日一二三四五六'.charAt((course.dayIndex + (this.preview?.settings.weekStartsOnSunday ? 0 : 1)) % 7)} · 第${course.startSection}–${course.endSection}节\n第${course.weeks.join('、')}周 · ${course.teacher} · ${course.location}`).fontSize(14).fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true }).fontFeature('"tnum" 1').fontColor(this.ink()).width('100%') })
+            }.padding(20)
+          }.layoutWeight(1)
+          Button('确认替换本机课表').id('edu-apply').enabled(!this.busy).width('90%').attributeModifier(new GlassButton(this.dark, true)).fontWeight(this.dark ? 360 : 400)
+            .onClick((): void => { AlertDialog.show({ title: '替换当前课表？', message: '本机课程将被替换，当前开学日期、作息与手动考试保留，学期周数会按课程需要扩展。建议提前导出备份。', primaryButton: { value: '取消', action: (): void => {} }, secondaryButton: { value: '确认替换', action: (): void => { this.apply(); } } }); })
+          Button('继续浏览').width('90%').backgroundColor(this.surface()).fontColor(this.ink()).fontWeight(this.dark ? 360 : 400).enabled(!this.busy).onClick((): void => this.dismissPreview())
+        }.height('100%').width('100%').padding({ bottom: 20 }).attributeModifier(new GlassMaterial(this.dark, true))
+      }
+      }.layoutWeight(1).width('100%')
+    }.width('100%').height('100%')
+    }.width('100%').height('100%').backgroundColor(this.bg())
+  }
+}

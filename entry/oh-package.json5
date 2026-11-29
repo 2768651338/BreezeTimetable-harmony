@@ -1,0 +1,1 @@
+{ "name": "entry", "version": "1.0.0", "description": "晚风课表主模块", "dependencies": { "ical.js": "file:../libs/ical.js-2.2.1.har" } }

@@ -1,0 +1,11 @@
+{
+  "string": [
+    { "name": "widget_timetable_name", "value": "今日课表" },
+    { "name": "widget_small_name", "value": "课表小卡片" },
+    { "name": "widget_small_description", "value": "2×2 课表卡片，可在应用内选择下一节课或今日列表及 3–5 门课程；显示最近一次系统刷新的内容" },
+    { "name": "widget_timetable_description", "value": "查看今日课程和下一堂课，点击打开晚风课表；卡片显示最近一次系统刷新的内容" },
+    { "name": "widget_form_ability_label", "value": "晚风课表桌面卡片" },
+    { "name": "widget_calendar_read_reason", "value": "读取晚风课表专属日历中的课程，避免重复导出" },
+    { "name": "widget_calendar_write_reason", "value": "将课表课程导出到晚风课表专属系统日历" }
+  ]
+}
