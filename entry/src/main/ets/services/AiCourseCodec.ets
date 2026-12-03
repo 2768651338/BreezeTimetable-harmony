@@ -1,19 +1,15 @@
 import { AppData, Course, ScheduleTemplate, cloneData, defaultData, validateCourse } from '../model/Models';
 import { SnapshotCodec, SnapshotJson } from './SnapshotCodec';
 
-/** Pure validation for the existing scene=timetable course protocol. No network or storage. */
+/** Pure validation for the timetable course protocol. No network or storage. */
 export class AiCourseCodec {
-  static readonly MAX_INPUT_BYTES: number = 64 * 1024;
+  /** 与 Android 及服务端 ai.maxInputBytes 默认值一致；运行时以 eduAiInfo 下发为准。 */
+  static readonly MAX_INPUT_BYTES: number = 256 * 1024;
 
   static validateInput(text: string): void {
-    if (!text.trim()) { throw new Error('课表可见文本为空，请打开当前学期课表后重试'); }
+    if (!text.trim()) { throw new Error('课表内容为空，请打开当前学期课表后重试'); }
     if (text.length > AiCourseCodec.MAX_INPUT_BYTES || SnapshotJson.byteLength(text) > AiCourseCodec.MAX_INPUT_BYTES) {
-      throw new Error('课表可见文本超过 64 KiB，请仅选择当前学期课表，本次未发送');
-    }
-    // Refuse markup instead of attempting to parse HTML or extract visible text
-    // from it. The native Web component caller supplies the visible table text.
-    if (/<\s*[!/]?[A-Za-z][A-Za-z0-9:-]*(?:\s|>|\/)/.test(text)) {
-      throw new Error('AI 导入仅接受教务可见表格文本，请勿提交 HTML 源码，本次未发送');
+      throw new Error('课表内容超过 256 KiB，请仅打开当前学期课表后重试，本次未发送');
     }
   }
 
@@ -64,7 +60,23 @@ export class AiCourseCodec {
     if (SnapshotJson.has(root, 'error')) { throw new Error('AI 返回错误信息，本批未导入'); }
   }
 
-  private static courses(value: Object, base: AppData): AppData {
+  /**
+   * 服务端 timetable/parseEduAi 的 notices：未注明星期节次的安排等。
+   * 空白项直接跳过（没有可提示的内容），非字符串项按结构损坏整批拒绝——
+   * 宁可失败也不能静默丢掉一条真实提醒。超长逐条截断。
+   */
+  static notices(payload: Record<string, Object>): string[] {
+    if (!SnapshotJson.has(payload, 'notices')) { return []; }
+    const result: string[] = [];
+    SnapshotJson.array(payload['notices'], 'AI 提示').forEach((item: Object): void => {
+      if (typeof item !== 'string') { throw new Error('AI 提示格式无效，本批未导入'); }
+      const text = (item as string).trim();
+      if (text) { result.push(text.substring(0, 300)); }
+    });
+    return result;
+  }
+
+  static courses(value: Object, base: AppData): AppData {
     let records: Object[];
     if (Array.isArray(value)) {
       records = SnapshotJson.array(value, 'AI 课程');

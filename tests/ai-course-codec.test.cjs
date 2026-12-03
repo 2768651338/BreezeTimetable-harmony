@@ -281,14 +281,16 @@ test('backend failure, truncation and malformed content reject even syntacticall
   ]) { assert.throws(() => AiCourseCodec.decodeResponse(body)); }
 });
 
-test('input permits visible math text and exactly 64 KiB, rejects HTML and never truncates', () => {
+test('input permits visible math text, cleaned table HTML and exactly 256 KiB, rejects empty and oversized', () => {
   AiCourseCodec.validateInput('星期一\t高等数学 1-2节 1-16周\n数学表达式：1 < 2，3 > 2');
-  AiCourseCodec.validateInput('A'.repeat(65536));
-  AiCourseCodec.validateInput('中'.repeat(21845));
-  for (const text of ['', '  \n\t', 'A'.repeat(65537), '中'.repeat(21846), '<table><tr><td>课程</td></tr></table>',
-    '<!DOCTYPE html>', '<script>alert(1)</script>', '<input type="password">']) {
+  AiCourseCodec.validateInput('A'.repeat(256 * 1024));
+  AiCourseCodec.validateInput('中'.repeat(87381));
+  // 与 Android 同口径：AI 导入发送清理后的课表表格 HTML，不再只接受 innerText。
+  AiCourseCodec.validateInput('<table class="qz-weeklyTable"><tr><td rowspan="2">课程</td></tr></table>');
+  for (const text of ['', '  \n\t', 'A'.repeat(256 * 1024 + 1), '中'.repeat(87382)]) {
     assert.throws(() => AiCourseCodec.validateInput(text));
   }
+  assert.throws(() => AiCourseCodec.validateInput('中'.repeat(87381) + 'A  '), /256 KiB/);
 });
 
 test('model output remains limited to 4 MB before JSON parsing', () => {
@@ -306,4 +308,47 @@ test('external captured model output passes the actual codec (offline artifact c
   if (process.env.YUNSHU_AI_COURSE_COUNT) {
     assert.equal(data.courses.length, Number(process.env.YUNSHU_AI_COURSE_COUNT));
   }
+});
+
+test('server timetable/parseEduAi payload yields courses plus notices', () => {
+  const course = record();
+  const payload = { courses: [course], notices: [' 第9周 形势与政策 未注明星期节次 ', ''] };
+  const data = AiCourseCodec.courses(payload.courses, defaultData());
+  assert.equal(data.courses.length, 1);
+  assert.deepEqual(AiCourseCodec.notices(payload), ['第9周 形势与政策 未注明星期节次']);
+  // 无 notices 键或空数组都不应产生提示，也不能因此丢弃课程。
+  assert.deepEqual(AiCourseCodec.notices({ courses: [course] }), []);
+  assert.deepEqual(AiCourseCodec.notices({ courses: [course], notices: [] }), []);
+});
+
+test('malformed notices reject the batch instead of silently dropping a warning', () => {
+  const course = record();
+  for (const notices of [[1], [null], [{}], ['ok', 2], [['']]]) {
+    assert.throws(() => AiCourseCodec.notices({ courses: [course], notices }), /提示格式无效/);
+  }
+});
+
+test('notice text is bounded so one long line cannot flood the confirm dialog', () => {
+  const long = '甲'.repeat(5000);
+  const notices = AiCourseCodec.notices({ notices: [long] });
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].length, 300);
+});
+
+test('server batch validation bounds sections and weeks before import', () => {
+  const sectioned = record();
+  sectioned.sections = { start: 1, end: 40 };
+  assert.throws(() => AiCourseCodec.courses([sectioned], defaultData()), /节次/);
+  const beyond = record();
+  beyond.weeks = [{ start: 1, end: 53 }];
+  assert.throws(() => AiCourseCodec.courses([beyond], defaultData()), /周次/);
+  const inverted = record();
+  inverted.sections = { start: 5, end: 3 };
+  assert.throws(() => AiCourseCodec.courses([inverted], defaultData()));
+  // 已知行为（非本次改动）：周次在 1..52 内但超出本地 maxWeek 时，编码器会抬高
+  // result.settings.maxWeek 以容纳该课程，因此客户端不在此处拒绝；学期总周数由
+  // 服务端按请求下发的 maxWeek 先判，避免保存阶段才失败。
+  const longer = record();
+  longer.weeks = [{ start: 1, end: 30 }];
+  assert.equal(AiCourseCodec.courses([longer], defaultData()).settings.maxWeek, 30);
 });

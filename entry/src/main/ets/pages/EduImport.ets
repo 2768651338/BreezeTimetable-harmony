@@ -6,6 +6,7 @@ import { AppStore } from '../services/AppStore';
 import { CloudService } from '../services/CloudService';
 import { EDU_SCHOOLS, EduSchool } from '../services/EduSchools';
 import { EduCourseCodec } from '../services/EduCourseCodec';
+import { AiCourseCodec } from '../services/AiCourseCodec';
 import { GlassTheme, GlassBackground, GlassMaterial, GlassButton, GlassInput } from '../components/GlassTheme';
 
 // 使用浏览器 DOM 选择可见课表；不采集输入框、密码、脚本或登录表单。
@@ -121,28 +122,70 @@ const COLLECT_AI_TEXT: string = `(function(){
     }
   }
   visitDocument(document,0);
-  var text='';
   for(var d=0;d<docs.length;d++){
     var password=docs[d].querySelectorAll('input[type=password]');
     for(var p=0;p<password.length;p++){if(visible(password[p]))throw new Error('请先完成教务登录，再进入课表查询页面');}
-    var tables=docs[d].querySelectorAll('table');
-    for(var t=0;t<tables.length;t++){
-      if(visible(tables[t])){
-        var candidate=(tables[t].innerText||'').trim();
-        if(candidate.length>text.length)text=candidate;
+  }
+  // 与 Android 一致：优先已知学期课表，否则按「星期表头 + 节次行」识别真正的二维课表。
+  var selected=null;
+  for(var d2=0;d2<docs.length;d2++){
+    var known=docs[d2].querySelectorAll('table.qz-weeklyTable,table#kbtable');
+    for(var k=0;k<known.length;k++){if(visible(known[k])){selected=known[k];break;}}
+    if(selected)break;
+  }
+  if(!selected){
+    for(var d3=0;d3<docs.length;d3++){
+      var tables=docs[d3].querySelectorAll('table');
+      for(var t=0;t<tables.length;t++){
+        var table=tables[t];
+        if(!visible(table)||table.rows.length<2)continue;
+        var weekdays=new Set();
+        var sectionRows=0;
+        var sectionHeading=false;
+        for(var r=0;r<table.rows.length;r++){
+          var cells=table.rows[r].cells;
+          var isSection=false;
+          for(var c=0;c<cells.length;c++){
+            var cellText=(cells[c].textContent||'').replace(/\\s+/g,'');
+            if(r<4){
+              var day=/^(?:星期|周)([一二三四五六日天])/.exec(cellText);
+              if(day)weekdays.add(day[1]==='天'?'日':day[1]);
+              if(/^(?:节次|节数|时间段)$/.test(cellText))sectionHeading=true;
+            }
+            if(c<2&&cells.length>=6){
+              if(/^(?:第)?[0-9一二三四五六七八九十]+(?:[-~～—、][0-9一二三四五六七八九十]+)?(?:[大小]?节|节次)$/.test(cellText))isSection=true;
+              if(sectionHeading&&/^[0-9]+(?:[-~～—、][0-9]+)?$/.test(cellText))isSection=true;
+            }
+          }
+          if(isSection)sectionRows++;
+        }
+        var courseCells=table.querySelectorAll('.kbcontent');
+        var hasCourseCells=false;
+        for(var k2=0;k2<courseCells.length;k2++){if(courseCells[k2].closest('table')===table)hasCourseCells=true;}
+        if(weekdays.size>=5&&(sectionRows>=2||hasCourseCells)&&(!selected||table.rows.length>selected.rows.length))selected=table;
       }
     }
   }
-  if(!text){
-    for(var d=0;d<docs.length;d++){
-      var body=docs[d].body;
-      var candidate=body?(body.innerText||'').trim():'';
-      if(candidate.length>text.length)text=candidate;
+  if(!selected)throw new Error('未找到可读取的课表，请先完成登录并进入课表查询页面');
+  var copy=selected.cloneNode(true);
+  var originals=selected.querySelectorAll('*');
+  var clones=copy.querySelectorAll('*');
+  for(var e=0;e<originals.length;e++){
+    var style=originals[e].ownerDocument.defaultView.getComputedStyle(originals[e]);
+    if(originals[e].hidden||style.display==='none'||style.visibility==='hidden'||style.visibility==='collapse'||Number(style.opacity)===0){if(clones[e].parentNode)clones[e].parentNode.removeChild(clones[e]);}
+  }
+  var privateNodes=copy.querySelectorAll('script,style,input,textarea,select,button,form,iframe,frame,object,embed,img');
+  for(var p2=0;p2<privateNodes.length;p2++)privateNodes[p2].remove();
+  var nodes=[copy].concat(Array.from(copy.querySelectorAll('*')));
+  for(var n=0;n<nodes.length;n++){
+    var attrs=Array.from(nodes[n].attributes);
+    for(var a=0;a<attrs.length;a++){
+      if(['rowspan','colspan','class','id','title'].indexOf(attrs[a].name)<0)nodes[n].removeAttribute(attrs[a].name);
     }
   }
-  if(!text)throw new Error('当前页面没有可读取的课表文字');
-  if(text.length>65536||new TextEncoder().encode(text).byteLength>65536)throw new Error('页面文字超过64 KiB，请进入单独的当前学期课表页');
-  return text;
+  var html=copy.outerHTML;
+  if(html.length>1048576||new TextEncoder().encode(html).byteLength>1048576)throw new Error('课表页面过大，请进入单独的当前学期课表页');
+  return html;
 })()`;
 
 @Entry
@@ -228,6 +271,15 @@ struct EduImport {
     return `(function(){\n${decoder.decodeToString(source)}\n${decoder.decodeToString(runner)}\nreturn collectGuatPage();\n})()`;
   }
 
+  // 当前活动作息模板的节次数。服务端据此整批校验节次范围，避免
+  // 「解析成功但保存时 validateCourse 报节次超出作息范围」。
+  private sectionCount(): number {
+    const snapshot = AppStore.shared().snapshot();
+    const active = snapshot.templates.find((item): boolean => item.id === snapshot.settings.activeScheduleId);
+    const count = active ? active.times.length : 0;
+    return Math.max(count, 6);
+  }
+
   private loadPendingAddress(): void {
     if (!this.controllerAttached || !this.pendingAddress) { return; }
     try {
@@ -273,15 +325,21 @@ struct EduImport {
       // Decode the single JSON envelope supplied by ArkWeb, without repairing
       // or repeatedly decoding a quoted HTML/string payload.
       const content = JSON.parse(raw) as string;
-      if (typeof content !== 'string' || !content.trim() || content.length > (this.aiMode ? 65536 : 1000000)) { throw new Error('页面未返回有效课表'); }
+      if (typeof content !== 'string' || !content.trim() || content.length > (this.aiMode ? AiCourseCodec.MAX_INPUT_BYTES : 1000000)) { throw new Error('页面未返回有效课表'); }
       let result: AppData;
       let notices: string[] = [];
       if (local) {
         const collected = EduCourseCodec.collectedPage(content, AppStore.shared().snapshot());
         result = collected.data;
         notices = collected.notices;
+      } else if (this.aiMode) {
+        // 本地学期周数与节数随请求下发，服务端据此整批校验，避免「解析成功但保存失败」。
+        const settings = AppStore.shared().snapshot().settings;
+        const parsed = await this.cloud.parseEduAi(content, settings.maxWeek, this.sectionCount(), session);
+        result = parsed.data;
+        notices = parsed.notices;
       } else {
-        result = this.aiMode ? await this.cloud.parseEduAi(content, session) : await this.cloud.parseEdu(content, school.id, session);
+        result = await this.cloud.parseEdu(content, school.id, session);
       }
       if (generation !== this.generation) { throw new Error('页面已跳转，请在课表查询页重新解析'); }
       if (!local && session.token !== AppStore.shared().auth().token) { throw new Error('登录状态已变化，请重新操作'); }

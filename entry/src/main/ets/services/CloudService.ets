@@ -80,6 +80,23 @@ export class CloudError extends Error {
   }
 }
 
+export class EduAiInfo {
+  enabled: boolean = false;
+  maxInputBytes: number = 256 * 1024;
+  maxParts: number = 7;
+}
+
+/** AI 解析结果：课程 + 服务端提示（未注明星期节次的安排等）。 */
+export class EduAiParsed {
+  data: AppData;
+  notices: string[];
+
+  constructor(data: AppData, notices: string[]) {
+    this.data = data;
+    this.notices = notices;
+  }
+}
+
 /** Stateless transport. The caller checks the captured account again before applying results. */
 export class CloudService {
   private readonly base: string = AppEnvironment.API_BASE;
@@ -226,6 +243,42 @@ export class CloudService {
     return EduCourseCodec.courses(entries, result);
   }
 
+  /** 服务端 AI 解析可能自纠重试并分片并发，超时必须高于普通接口。 */
+  private static isAiParse(path: string, fields?: Record<string, string>): boolean {
+    if (path === 'timetable/parseEduAi') { return true; }
+    return path === 'gpt/aiSuggest' && !!fields && fields['scene'] === 'timetable';
+  }
+
+  /** 服务端 AI 能力探测：未配置时 enabled=false，客户端据此提前给出明确提示。 */
+  async eduAiInfo(session: AuthSession): Promise<EduAiInfo> {
+    const body = await this.request('timetable/eduAiInfo', undefined, this.sessionToken(session));
+    const data = SnapshotJson.object(body['data'], 'AI 能力信息');
+    return {
+      enabled: SnapshotJson.flag(data, 'enabled', false),
+      maxInputBytes: SnapshotJson.number(data, 'maxInputBytes', 256 * 1024, 32 * 1024, 1024 * 1024),
+      maxParts: SnapshotJson.number(data, 'maxParts', 7, 1, 64)
+    };
+  }
+
+  /**
+   * AI 解析：本地学期周数与节数随请求下发，服务端据此整批校验，
+   * 避免「解析成功但保存失败」。返回课程与需要用户注意的提示。
+   */
+  async parseEduAi(text: string, maxWeek: number, sectionCount: number, session: AuthSession): Promise<EduAiParsed> {
+    const token = this.sessionToken(session);
+    AiCourseCodec.validateInput(text);
+    const base = AppStore.shared().snapshot();
+    const fields: Record<string, string> = {
+      'token': token, 'content': text,
+      'maxWeek': String(maxWeek), 'sectionCount': String(sectionCount)
+    };
+    const body = await this.request('timetable/parseEduAi', fields, token);
+    this.checkCapturedSession(session);
+    const payload = SnapshotJson.object(body['data'], 'AI 解析结果');
+    return new EduAiParsed(AiCourseCodec.courses(SnapshotJson.array(payload['courses'], 'AI 课程'), base),
+      AiCourseCodec.notices(payload));
+  }
+
   async partnerTimetable(session: AuthSession): Promise<AppData> {
     const token = this.sessionToken(session);
     const body = await this.request('userRelation/partnerTimetable', undefined, token);
@@ -233,16 +286,6 @@ export class CloudService {
     const result = SnapshotCodec.decode(this.snapshotText(body, '对方暂无共享课表'));
     result.settings.cloudUpdatedAt = 0;
     return result;
-  }
-
-  /** Caller supplies only visible timetable text and checks the captured session before applying. */
-  async parseEduAi(text: string, session: AuthSession): Promise<AppData> {
-    const token = this.sessionToken(session);
-    AiCourseCodec.validateInput(text);
-    const base = AppStore.shared().snapshot();
-    const fields: Record<string, string> = { 'token': token, 'scene': 'timetable', 'context': text };
-    const body = await this.request('gpt/aiSuggest', fields, token);
-    return AiCourseCodec.decodeResponse(body, base);
   }
 
   async fetchExams(session: AuthSession): Promise<Exam[]> {
@@ -424,7 +467,7 @@ export class CloudService {
       method: fields ? http.RequestMethod.POST : http.RequestMethod.GET,
       header: headers, expectDataType: http.HttpDataType.STRING, usingCache: false,
       connectTimeout: path.startsWith('system/app?') ? 10000 : 15000,
-      readTimeout: path === 'gpt/aiSuggest' && fields && fields['scene'] === 'timetable' ? 120000 :
+      readTimeout: CloudService.isAiParse(path, fields) ? 150000 :
         (path.startsWith('system/app?') ? 15000 : 30000),
       // The envelope escapes the inner JSON; permit envelope overhead, then check
       // the extracted snapshot against its own stricter 4 MB limit.
