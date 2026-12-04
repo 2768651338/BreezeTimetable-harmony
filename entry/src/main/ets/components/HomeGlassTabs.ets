@@ -74,8 +74,14 @@ export struct HomeGlassTabs {
   private tabLabel(mode: string, label: string) {
     Row() {
       Button() {
-        Text(label).fontSize(13).fontColor(GlassTheme.ink(this.dark))
-          .fontWeight(this.dark ? 560 : 600, { enableVariableFontWeight: true })
+        // 图标与文字同色：选中态由下面的底色负责区分，图标单独换个颜色会
+        // 让「上课/考试」看起来是两个不同性质的按钮。
+        Row({ space: 6 }) {
+          Image(mode === 'exam' ? $r('app.media.layout_tab_exam') : $r('app.media.layout_tab_course'))
+            .width(16).height(16).fillColor(GlassTheme.ink(this.dark)).accessibilityLevel('no')
+          Text(label).fontSize(13).fontColor(GlassTheme.ink(this.dark))
+            .fontWeight(this.dark ? 560 : 600, { enableVariableFontWeight: true })
+        }
       }.id(`home-view-${mode}`).type(ButtonType.Normal).width('100%').height(44)
         .padding(0).borderRadius(22)
         .attributeModifier(new HomeTabLabel(this.dark, this.mode === mode))
@@ -99,7 +105,9 @@ export struct HomeGlassTabs {
         .barPosition(BarPosition.End).barOverlap(true).barHeight(52)
         .divider({ mode: DividerMode.NONE }).barBackgroundColor(Color.Transparent)
         .barFloatingStyle({
-          barWidth: { smallWidth: 186, mediumWidth: 186, largeWidth: 186 },
+          // 加了 16vp 图标 + 6vp 间距后，每格内容从 38vp 变成 60vp 宽，
+          // 药丸底宽同步放大，否则「考试」两个字会被挤到换行。
+          barWidth: { smallWidth: 216, mediumWidth: 216, largeWidth: 216 },
           barSideMargin: 16, barBottomMargin: 12,
           gradientMask: { maskColor: Color.Transparent, maskHeight: 1 },
           lightColor: this.dark ? '#33E6EAF2' : '#33FFFFFF',
@@ -122,7 +130,7 @@ export struct HomeGlassTabs {
         Row() {
           Row() { this.tabLabel('class', '上课') }.layoutWeight(1)
           Row() { this.tabLabel('exam', '考试') }.layoutWeight(1)
-        }.width(186).constraintSize({ maxWidth: 'calc(100% - 32vp)' }).height(52)
+        }.width(216).constraintSize({ maxWidth: 'calc(100% - 32vp)' }).height(52)
           .borderRadius(26).margin({ bottom: 12 }).attributeModifier(new GlassMaterial(this.dark, true))
       }.id('home-glass-fallback').width('100%').height('100%')
     }

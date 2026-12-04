@@ -33,6 +33,11 @@ import { HomeGlassTabs } from '../components/HomeGlassTabs';
 import { WidgetDisplayConfig, WidgetDisplayPreference } from '../services/WidgetDisplayPreference';
 import { TimetableCourseCard } from '../components/TimetableCourseCard';
 import { GlassTheme, GlassBackground, GlassMaterial, GlassButton, GlassInput, GlassToggle, GlassSlider } from '../components/GlassTheme';
+import { FlowLightBand, GlassNoise, AxisRail } from '../components/FlowGlassViews';
+import { FlowGlass } from '../components/FlowGlass';
+import { TimetableHeader } from '../components/TimetableHeader';
+import { TimetableBreakpoint, TimetableMetrics, breakpointOf, overlapLanes, CourseLane } from '../utils/TimetableLayout';
+import { MotionPrefs } from '../utils/MotionPrefs';
 
 @Entry
 @Component
@@ -61,6 +66,10 @@ struct Index {
   @State showWeeks: boolean = false;
   @State settingsSection: string = 'menu';
   @State gridHeight: number = 600;
+  @State gridWidth: number = 360;
+  @State reduceMotion: boolean = false;
+  private stopMotionWatch: () => void = (): void => {};
+  private laneCache: Map<string, Map<number, CourseLane>> = new Map<string, Map<number, CourseLane>>();
   @State editing: Course = new Course();
   @State message: string = '';
   @State systemMessage: string = '';
@@ -71,6 +80,8 @@ struct Index {
   @State focusedInput: string = '';
   @State sms: boolean = false;
   @State loginAgreed: boolean = false;
+  // 教务导入被登录拦住后，登录成功要自动续上。
+  @State pendingEduImport: boolean = false;
   @State clockLocked: boolean = false;
   @State clockImmersive: boolean = false;
   @State clockWide: boolean = false;
@@ -137,6 +148,8 @@ struct Index {
 
   aboutToAppear(): void {
     this.autoSync.reset();
+    this.reduceMotion = MotionPrefs.reduceMotion();
+    this.stopMotionWatch = MotionPrefs.observe((reduce: boolean): void => { this.reduceMotion = reduce; });
     this.load();
     this.timer = setInterval((): void => { if (this.cooldown > 0) { this.cooldown -= 1; } }, 1000);
   }
@@ -144,6 +157,7 @@ struct Index {
   aboutToDisappear(): void {
     this.updateVisible = false; this.updateRequest += 1;
     if (this.timer >= 0) { clearInterval(this.timer); } this.autoSync.stop(); this.keepScreen(false);
+    this.stopMotionWatch(); this.stopMotionWatch = (): void => {};
   }
 
   onPageShow(): void {
@@ -213,6 +227,26 @@ struct Index {
     if (this.examDirty || this.settingsDirty) {
       AlertDialog.show({ title: '放弃未保存的修改？', message: '离开后，尚未保存的设置或考试编辑将丢失。', primaryButton: { value: '继续编辑', action: (): void => {} }, secondaryButton: { value: '放弃并离开', action: (): void => { this.examDirty = false; this.settingsDirty = false; action(); } } });
     } else { action(); }
+  }
+
+  /** 教务导入需要登录：未登录时在点击处提示，并提供直达登录的入口。 */
+  private openEduImport(): void {
+    if (this.session.token) {
+      this.pendingEduImport = false;
+      this.goEduImport();
+      return;
+    }
+    this.pendingEduImport = true;
+    AlertDialog.show({
+      title: '需要登录',
+      message: '教务导入需要登录云枢账号，登录后才能解析并保存课表。登录成功后会自动继续进入教务导入。',
+      primaryButton: { value: '去登录', action: (): void => { this.page = 'account'; } },
+      secondaryButton: { value: '取消', action: (): void => { this.pendingEduImport = false; } }
+    });
+  }
+
+  private goEduImport(): void {
+    this.getUIContext().getRouter().pushUrl({ url: 'pages/EduImport' }).catch((error: Error): void => { this.message = error.message; });
   }
 
   private async checkUpdate(automatic: boolean = false): Promise<void> {
@@ -862,10 +896,46 @@ struct Index {
     } catch (error) { this.message = (error as Error).message; }
   }
 
+  /**
+   * 动作条目的图标。标题是动态文案（备份摘要、登录名都会拼进标签），按语义关键字
+   * 归类；命中不了时回落到右箭头，不给一个会误导人的图标。
+   * 注意 label 是 actionLabel() 解析后的文案：auto-backup 会变成「自动云备份：已开启/已关闭」，
+   * 所以这里匹配的是中文成品文案而不是原始 key。
+   */
+  private actionIcon(label: string): Resource {
+    if (label.includes('自动云备份') || label.includes('备份到云端') || label.includes('使用本地覆盖云端')
+      || label.includes('从云端恢复') || label.includes('云枢账号') || label.includes('云同步与备份')) {
+      return $r('app.media.layout_cloud');
+    }
+    if (label.includes('口令') || label.includes('分享链接') || label.includes('伙伴课表')) {
+      return $r('app.media.layout_share');
+    }
+    if (label.includes('图片') || label.includes('相册')) {
+      return $r('app.media.layout_image');
+    }
+    if (label.includes('导入') || label.includes('教务') || label.includes('ICS')) {
+      return $r('app.media.layout_calendar');
+    }
+    if (label.includes('导出')) {
+      return $r('app.media.layout_download');
+    }
+    if (label.includes('退出')) {
+      return $r('app.media.layout_logout');
+    }
+    if (label.includes('桌面课表卡片')) { return $r('app.media.layout_menu'); }
+    if (label.includes('课程时钟')) { return $r('app.media.layout_clock'); }
+    if (label.includes('取消')) { return $r('app.media.layout_info'); }
+    return $r('app.media.layout_info');
+  }
+
   @Builder
   action(label: string, detail: string, click: () => void) {
     Button() {
       Row({ space: 12 }) {
+        // 动作条目原先没有图标，和上下相邻的设置条目混排时图标时有时无。
+        Stack() {
+          Image(this.actionIcon(this.actionLabel(label))).width(19).height(19).fillColor(this.accent()).accessibilityLevel('no')
+        }.width(34).height(34).borderRadius(10).backgroundColor(this.dark ? '#244C7DD8' : '#243C77BA')
         Column({ space: 4 }) {
           Text(this.actionLabel(label)).fontSize(14).fontWeight(this.dark ? 460 : 500, { enableVariableFontWeight: true }).fontColor(this.ink()).fontFeature('"tnum" 1')
           if (this.actionDetail(label, detail)) { Text(this.actionDetail(label, detail)).fontSize(11).fontColor(this.muted()).fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true }).fontFeature('"tnum" 1').maxLines(3) }
@@ -994,8 +1064,44 @@ struct Index {
     this.navigate((): void => { this.tab = 3; this.settingsSection = section; this.showWeeks = false; this.message = ''; });
   }
 
+  /** 当天可见课程，按起始节次排序（供分栏计算与渲染复用同一顺序）。 */
+  private dayCourses(day: number, week: number): Course[] {
+    return this.visible(day, week).sort((left: Course, right: Course): number =>
+      left.startSection - right.startSection || left.endSection - right.endSection || left.id - right.id);
+  }
+
+  /** 当前天列的车道分配结果（按周缓存，避免每帧重算）。 */
+  private dayLanes(day: number, week: number): Map<number, CourseLane> {
+    const key = `${this.partnerView ? 'p' : 'o'}-${week}-${day}-${this.laneRevision()}`;
+    const cached = this.laneCache.get(key);
+    if (cached !== undefined) { return cached; }
+    const courses = this.dayCourses(day, week);
+    const lanes = overlapLanes(
+      courses.map((course: Course): number => course.startSection),
+      courses.map((course: Course): number => course.endSection),
+      courses.map((course: Course): number => course.id)
+    );
+    this.laneCache.set(key, lanes);
+    return lanes;
+  }
+
+  /** 课程数据版本号：任一课程 id/节次变化都会让车道缓存失效。 */
+  private laneRevision(): string {
+    const courses = this.partnerView ? this.partnerCourses : this.data.courses;
+    return `${courses.length}-${courses.length ? courses[courses.length - 1].updatedAt : 0}`;
+  }
+
+  private laneInfo(courseId: number, day: number, week: number): CourseLane {
+    return this.dayLanes(day, week).get(courseId) ?? { lane: 0, lanes: 1 };
+  }
+
+  private breakpoint(): TimetableBreakpoint {
+    return breakpointOf(this.gridWidth);
+  }
+
   private rowHeight(): number {
-    return Math.max(45, (this.gridHeight - 12) / Math.max(8, this.template().times.length));
+    const floor = TimetableMetrics.minRowHeight(this.breakpoint());
+    return Math.max(floor, (this.gridHeight - 12) / Math.max(8, this.template().times.length));
   }
 
   private rowSpacing(): number { return this.gridSpacing * 0.8; }
@@ -1005,7 +1111,9 @@ struct Index {
     if (section === 'transfer') { return $r('app.media.layout_share'); }
     if (['tools', 'reminder'].includes(section)) { return $r('app.media.layout_bell'); }
     if (['clock', 'schedule'].includes(section)) { return $r('app.media.layout_clock'); }
-    if (section === 'data' || section === 'display') { return $r('app.media.layout_settings'); }
+    // 数据与备份用云，显示设置仍用齿轮：两者原本共用齿轮，混排时读不出差别。
+    if (section === 'data') { return $r('app.media.layout_cloud'); }
+    if (section === 'display') { return $r('app.media.layout_settings'); }
     if (section === 'about') { return $r('app.media.layout_info'); }
     return $r('app.media.layout_calendar');
   }
@@ -1014,13 +1122,11 @@ struct Index {
   settingsEntry(label: string, description: string, section: string, category: boolean = false) {
     Button() {
       Row({ space: category ? 14 : 12 }) {
-        if (category) {
-          Image(this.settingsIcon(section)).width(22).height(22).fillColor(this.accent()).accessibilityLevel('no')
-        } else {
-          Stack() {
-            Image(this.settingsIcon(section)).width(19).height(19).fillColor(this.accent()).accessibilityLevel('no')
-          }.width(34).height(34).borderRadius(10).backgroundColor(this.dark ? '#244C7DD8' : '#243C77BA')
-        }
+        // 一级分类与二级条目共用同一个 34dp 圆角图标块：原先分类只有 22dp 裸图标，
+        // 层级重量反而比它下面的条目更轻。
+        Stack() {
+          Image(this.settingsIcon(section)).width(19).height(19).fillColor(this.accent()).accessibilityLevel('no')
+        }.width(34).height(34).borderRadius(10).backgroundColor(this.dark ? '#244C7DD8' : '#243C77BA')
         Column({ space: category ? 4 : 0 }) {
           Text(label).fontSize(category ? 15 : 14).fontWeight(this.dark ? 460 : 500, { enableVariableFontWeight: true }).fontColor(this.ink())
           Text(description).fontSize(11).fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true }).fontColor(this.muted()).maxLines(2)
@@ -1041,7 +1147,7 @@ struct Index {
   plusMenu() {
     Menu() {
       MenuItem({ content: '教务导入' }).contentFont({ size: 14, weight: this.dark ? 360 : 400 }).onClick((): void => {
-        this.getUIContext().getRouter().pushUrl({ url: 'pages/EduImport' }).catch((error: Error): void => { this.message = error.message; });
+        this.openEduImport();
       })
       MenuItem({ content: '口令导入' }).contentFont({ size: 14, weight: this.dark ? 360 : 400 }).onClick((): void => { this.page = 'transfer'; })
       MenuItem({ content: '云端恢复' }).contentFont({ size: 14, weight: this.dark ? 360 : 400 }).onClick((): void => { this.page = 'account'; })
@@ -1191,23 +1297,17 @@ struct Index {
         ExamSummary({ exams: this.data.exams, dark: this.dark,
           onManage: (): void => { this.navigate((): void => { this.tab = 1; }); } }).enabled(!this.busy)
       }
-      Row() {
-        Column({ space: 2 }) {
-          Text(`${weekDates(this.data.settings, this.week)[0].getMonth() + 1}`).fontSize(17).fontColor(this.ink()).fontFeature('"tnum" 1')
-            .fontWeight(this.dark ? 660 : 700, { enableVariableFontWeight: true })
-          Text('月').fontSize(9).fontColor(this.muted()).fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true })
-        }.width(44).justifyContent(FlexAlign.Center)
-        ForEach(weekDates(this.data.settings, this.week), (date: Date, day: number) => {
-          Column({ space: 2 }) {
-            Text((this.data.settings.weekStartsOnSunday ? ['日','一','二','三','四','五','六'] : ['一','二','三','四','五','六','日'])[day]).fontSize(12).fontColor(dateText(date) === dateText(new Date()) ? this.accent() : this.muted()).fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true })
-            Text(`${date.getDate()}`).id(`week-date-${day}`).fontSize(12).fontFeature('"tnum" 1')
-              .fontWeight((dateText(date) === dateText(new Date()) ? 600 : 400) - (this.dark ? 40 : 0), { enableVariableFontWeight: true })
-              .fontColor(dateText(date) === dateText(new Date()) ? '#FFFFFF' : this.muted())
-              .width(26).height(26).textAlign(TextAlign.Center).borderRadius(8)
-              .backgroundColor(dateText(date) === dateText(new Date()) ? GlassTheme.today(this.dark) : Color.Transparent)
-          }.layoutWeight(1)
-        }, (date: Date): string => dateText(date))
-      }.padding({ left: 10, right: 10, top: 4, bottom: 4 }).width('100%')
+      TimetableHeader({
+        weekDates: weekDates(this.data.settings, this.week),
+        todayIndex: -1,
+        weekStartsOnSunday: this.data.settings.weekStartsOnSunday,
+        dark: this.dark,
+        breakpoint: this.breakpoint(),
+        accentColor: this.accent(),
+        inkColor: this.ink(),
+        mutedColor: this.muted(),
+        backgroundEnabled: this.backgroundStrength > 0
+      })
       WeekPager({ week: $week, maxWeek: this.data.settings.maxWeek, interactive: !this.busy,
         content: (week: number): void => { this.timetableWeek(week); } }).layoutWeight(1)
           .onSizeChange((_old: SizeOptions, size: SizeOptions): void => {
@@ -1223,56 +1323,100 @@ struct Index {
       ExamGrid({ data: this.data, week: week, dark: this.dark, spacing: this.rowSpacing(), rowHeight: this.rowHeight(),
         onManage: (): void => { this.navigate((): void => { this.tab = 1; }); } }).layoutWeight(1).enabled(!this.busy)
     } else {
-      Scroll() {
-        Row() {
-          Column({ space: this.rowSpacing() }) {
-            ForEach(this.template().times, (time: SectionTime) => {
-              Column() {
-                Text(time.index.toString()).id(`course-section-${time.index}`).fontSize(13).fontFeature('"tnum" 1').fontWeight(this.dark ? 560 : 600, { enableVariableFontWeight: true }).fontColor(this.muted())
-                if (this.data.settings.showTimeInfo) {
-                  Text(time.start).fontSize(8).fontFeature('"tnum" 1').fontColor(this.muted()).fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true })
-                }
-              }.height(this.rowHeight()).width(42).justifyContent(FlexAlign.Center)
-            })
-          }
-          ForEach([0,1,2,3,4,5,6], (day: number) => {
+      Stack({ alignContent: Alignment.TopStart }) {
+        // 页面级流光：位于所有内容之下，不拦截点击。
+        FlowLightBand({ dark: this.dark, reduceMotion: this.reduceMotion,
+          intensity: this.reduceMotion ? 0.7 : 1 })
+        Scroll() {
+          Row() {
+            // 时间轴：刻度轨 + 节次号，与网格行高同源对齐。
             Stack({ alignContent: Alignment.TopStart }) {
+              AxisRail({ dark: this.dark, sectionCount: this.template().times.length,
+                rowHeight: this.rowHeight(), rowSpacing: this.rowSpacing(), breakpoint: this.breakpoint() })
               Column({ space: this.rowSpacing() }) {
                 ForEach(this.template().times, (time: SectionTime) => {
-                  Button('').type(ButtonType.Normal).height(this.rowHeight()).width('100%').borderRadius(14)
-                    .backgroundColor(GlassTheme.quietSurface(this.dark)).enabled(!this.busy && !this.partnerView)
-                    .accessibilityText(this.partnerView ? `星期列${day + 1}第${time.index}节，伙伴课程只读` : `星期列${day + 1}第${time.index}节，添加课程`)
-                    .onClick((): void => { if (!this.partnerView) { this.addCourse(day, time.index); } })
+                  Column() {
+                    Text(time.index.toString()).id(`course-section-${time.index}`)
+                      .fontSize(TimetableMetrics.axisIndexSize(this.breakpoint()))
+                      .fontFeature('"tnum" 1')
+                      .fontWeight(this.dark ? 560 : 600, { enableVariableFontWeight: true })
+                      .fontColor(this.muted())
+                    if (this.data.settings.showTimeInfo && TimetableMetrics.showStartTime(this.breakpoint())) {
+                      Text(time.start).fontSize(8).fontFeature('"tnum" 1').fontColor(this.muted())
+                        .fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true })
+                    }
+                  }.height(this.rowHeight()).width('100%').justifyContent(FlexAlign.Center)
                 })
-              }
-              ForEach(this.visible(day, week).sort((left: Course, right: Course): number =>
-                left.startSection - right.startSection || left.endSection - right.endSection || left.id - right.id), (course: Course) => {
-                TimetableCourseCard({
-                  courseId: course.id,
-                  name: course.name,
-                  details: this.courseCardDetails(course, day, week),
-                  dark: this.dark,
-                  partner: this.partnerView,
-                  currentWeek: course.weeks.includes(week),
-                  cardBackground: GlassTheme.courseBase(course.colorIndex),
-                  colorIndex: course.colorIndex,
-                  heightPx: (course.endSection - course.startSection + 1) * (this.rowHeight() + this.rowSpacing()) - this.rowSpacing(),
-                  rowStride: this.rowHeight() + this.rowSpacing(),
-                  startSection: course.startSection,
-                  description: this.courseAccessibility(course),
-                  onOpen: (id: number): void => this.chooseById(id, day, week)
-                })
-              }, (course: Course): string =>
-                `${this.partnerView ? this.partnerCourses.length : this.data.courses.length}-${course.id}-${week}-${course.updatedAt}`)
-            }.padding({ left: 1.5, right: 1.5 }).layoutWeight(1)
-              .height(this.template().times.length * (this.rowHeight() + this.rowSpacing()) - this.rowSpacing())
+              }.width('100%')
+            }
+            .width(TimetableMetrics.axisWidth(this.breakpoint()))
+            .height(this.template().times.length * (this.rowHeight() + this.rowSpacing()) - this.rowSpacing())
+
+            ForEach([0,1,2,3,4,5,6], (day: number) => {
+              this.timetableDayColumn(day, week)
+            })
+          }
+          .padding({
+            left: TimetableMetrics.horizontalPadding(this.breakpoint()),
+            right: TimetableMetrics.horizontalPadding(this.breakpoint()),
+            top: 2, bottom: 86
           })
-        }.padding({ left: 8, right: 8, top: 2, bottom: 86 }).width('100%').alignItems(VerticalAlign.Top)
-      }.id('course-week-grid').layoutWeight(1).width('100%')
+          .width('100%')
+          .alignItems(VerticalAlign.Top)
+          .onAreaChange((_old: Area, now: Area): void => {
+            const w = Number(now.width);
+            if (Number.isFinite(w) && w > 0 && Math.abs(w - this.gridWidth) > 0.5) { this.gridWidth = w; }
+          })
+        }.id('course-week-grid').layoutWeight(1).width('100%')
+      }.layoutWeight(1).width('100%')
       if (!(this.partnerView ? this.partnerCourses : this.data.courses).length) {
         Text(this.partnerView ? `${this.partnerLabel()}当前没有共享课程` : '点击空白节次添加课程，也可以导入已有课表').fontSize(12).fontColor(this.muted()).fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true }).padding(12)
       }
     }
+  }
+
+  /**
+   * 单天列：背景格 + 按车道分栏的课程卡。
+   * 重叠课程通过 overlapLanes 计算车道，卡宽 = 1/lanes，因此不会互相压盖。
+   */
+  @Builder
+  timetableDayColumn(day: number, week: number) {
+    Stack({ alignContent: Alignment.TopStart }) {
+      Column({ space: this.rowSpacing() }) {
+        ForEach(this.template().times, (time: SectionTime) => {
+          Button('').type(ButtonType.Normal).height(this.rowHeight()).width('100%')
+            .borderRadius(this.breakpoint() === TimetableBreakpoint.COMPACT ? 10 : 14)
+            .backgroundColor(FlowGlass.cellSurface(this.dark))
+            .enabled(!this.busy && !this.partnerView)
+            .accessibilityText(this.partnerView ? `星期列${day + 1}第${time.index}节，伙伴课程只读` : `星期列${day + 1}第${time.index}节，添加课程`)
+            .onClick((): void => { if (!this.partnerView) { this.addCourse(day, time.index); } })
+        })
+      }
+      ForEach(this.dayCourses(day, week), (course: Course) => {
+        TimetableCourseCard({
+          courseId: course.id,
+          name: course.name,
+          details: this.courseCardDetails(course, day, week),
+          dark: this.dark,
+          partner: this.partnerView,
+          currentWeek: course.weeks.includes(week),
+          cardBackground: GlassTheme.courseBase(course.colorIndex),
+          colorIndex: course.colorIndex,
+          heightPx: (course.endSection - course.startSection + 1) * (this.rowHeight() + this.rowSpacing()) - this.rowSpacing(),
+          rowStride: this.rowHeight() + this.rowSpacing(),
+          startSection: course.startSection,
+          lane: this.laneInfo(course.id, day, week).lane,
+          lanes: this.laneInfo(course.id, day, week).lanes,
+          breakpoint: this.breakpoint(),
+          description: this.courseAccessibility(course),
+          onOpen: (id: number): void => this.chooseById(id, day, week)
+        })
+      }, (course: Course): string =>
+        `${this.partnerView ? this.partnerCourses.length : this.data.courses.length}-${course.id}-${week}-${course.updatedAt}`)
+    }
+    .padding({ left: 1.5, right: 1.5 })
+    .layoutWeight(1)
+    .height(this.template().times.length * (this.rowHeight() + this.rowSpacing()) - this.rowSpacing())
   }
 
   @Builder
@@ -1349,6 +1493,11 @@ struct Index {
               this.password = '';
               this.loginAgreed = false;
               this.message = '登录成功';
+              if (this.pendingEduImport) {
+                this.pendingEduImport = false;
+                this.page = '';
+                this.goEduImport();
+              }
             });
           })
         } else {
@@ -1410,7 +1559,7 @@ struct Index {
     Scroll() {
       Column({ space: 14 }) {
         this.action('云枢账号与云备份', this.session.token ? this.session.name : '登录、备份与恢复', (): void => { this.page = 'account'; })
-        this.action('教务导入', '登录学校教务系统并解析课表', (): void => { this.getUIContext().getRouter().pushUrl({ url: 'pages/EduImport' }).catch((err: Error): void => { this.message = err.message; }); })
+        this.action('教务导入', '登录学校教务系统并解析课表', (): void => { this.openEduImport(); })
         this.action('导出课表备份', '与 Android 版兼容的 JSON 文件', (): void => { this.run(async (): Promise<void> => { if (await FileService.exportJson(this.context(), SnapshotCodec.encode(this.data))) { this.message = '备份文件已导出'; } }); })
         this.action('导出完整课表图片', `第 ${this.week} 周 · 包含全部节次与课程明细`, (): void => { this.run(async (): Promise<void> => { if (await ImageExporter.export(this.context(), this.data, this.week, this.appName)) { this.message = '课表图片已导出'; } }); })
         this.action('保存课表图片到相册', `第 ${this.week} 周 · 包含全部节次与课程明细`, (): void => {
