@@ -27,7 +27,7 @@ export default function appUpdateTest(): void {
       const settings = async (): Promise<void> => {
         await dismissOffer();
         if (await ui.driver.findComponent(ON.id('about-panel'))) {
-          await ui.tap(ON.type('Button').text('‹ 返回'), 'normal update About return');
+          await ui.tap(ON.id('header-back'), 'normal update About return');
           await ui.required(ON.id('tab-3'), 'actual settings navigation after About return');
         }
         await ui.tab(3);

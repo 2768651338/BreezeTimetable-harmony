@@ -371,7 +371,9 @@ struct EduImport {
     GlassBackground({ dark: this.dark })
     Column({ space: 8 }) {
       Row({ space: 8 }) {
-        Button('‹ 返回').backgroundColor(Color.Transparent).fontColor(this.accent()).fontWeight(this.dark ? 360 : 400).enabled(!this.busy).onClick((): void => { if (!this.onBackPress()) { this.getUIContext().getRouter().back(); } })
+        Button() { Image($r('app.media.layout_back')).width(22).height(22).fillColor(this.accent()) }
+          .id('edu-back').width(44).height(44).backgroundColor(Color.Transparent).accessibilityText('返回')
+          .enabled(!this.busy).onClick((): void => { if (!this.onBackPress()) { this.getUIContext().getRouter().back(); } })
         Text('教务导入').fontSize(21).fontWeight(this.dark ? 560 : 600, { enableVariableFontWeight: true }).fontColor(this.ink()).layoutWeight(1)
         Button('解析课表').id('edu-parse').attributeModifier(new GlassButton(this.dark, true)).fontWeight(this.dark ? 360 : 400).enabled(this.loaded && !this.busy && !this.preview).onClick((): void => { this.parse(); })
       }.width('100%').padding(12)

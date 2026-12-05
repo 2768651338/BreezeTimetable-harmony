@@ -50,7 +50,7 @@ export class CalendarUi {
 
   async home(): Promise<void> {
     if (await this.ui.driver.findComponent(ON.id('page-title').text('导入与分享'))) {
-      await this.ui.tap(ON.type('Button').text('‹ 返回'), 'normal transfer header return');
+      await this.ui.tap(ON.id('header-back'), 'normal transfer header return');
       await this.ui.required(ON.id('tab-0'), 'main navigation after normal transfer return');
     }
     await this.ui.tab(0);

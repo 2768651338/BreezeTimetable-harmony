@@ -40,8 +40,8 @@ export default function partnerTest(): void {
         await ui.tap(ON.text('退出登录', MatchPattern.STARTS_WITH), 'normal partner account logout');
         await ui.tap(ON.text('退出'), 'confirm partner account logout');
         await ui.required(ON.id('login-account'), 'logged-out account form after partner test');
-        if (await ui.search(ON.type('Button').text('‹ 返回'), 'return from partner account page')) {
-          await ui.tap(ON.type('Button').text('‹ 返回'), 'normal return after partner test');
+        if (await ui.search(ON.id('header-back'), 'return from partner account page')) {
+          await ui.tap(ON.id('header-back'), 'normal return after partner test');
         }
       };
       try {

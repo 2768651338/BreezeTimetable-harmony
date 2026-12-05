@@ -239,7 +239,7 @@ export default function shareTextsTest(): void {
             await delegator.startAbility({ bundleName: 'com.yunshu.timetable', moduleName: 'entry', abilityName: 'EntryAbility' });
             await ui.driver.waitForComponent(ON.id('about-panel'), 3000);
           }
-          if (await ui.driver.findComponent(ON.id('about-panel'))) { await ui.tap(ON.type('Button').text('‹ 返回'), 'normal About return after mail'); }
+          if (await ui.driver.findComponent(ON.id('about-panel'))) { await ui.tap(ON.id('header-back'), 'normal About return after mail'); }
           await ui.tab(0);
           if ((await prefs.get('data', '') as string) !== raw || JSON.stringify(await SessionVault.read()) !== JSON.stringify(session)) { throw new Error('Contact fallback changed complete Preferences or Vault'); }
         } catch (error) { errors.push(error as Error); }

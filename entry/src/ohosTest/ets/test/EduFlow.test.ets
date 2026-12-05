@@ -418,7 +418,7 @@ class EduFlowUi {
       if (await this.ui.driver.findComponent(ON.id('tab-0').inWindow(EDU_FLOW_APP))) { await this.ui.tab(0); return; }
       const cancel = await this.ui.driver.findComponent(ON.type('Button').text('取消导入').inWindow(EDU_FLOW_APP));
       if (cancel) { await cancel.click(); await this.idleApp(); continue; }
-      await (await this.clickable(ON.type('Button').text('‹ 返回').inWindow(EDU_FLOW_APP), 'normal native page return')).click();
+      await (await this.clickable(ON.id('header-back').inWindow(EDU_FLOW_APP), 'normal native page return')).click();
       await this.idleApp();
     }
     throw new Error('Normal UI did not return to timetable navigation');

@@ -105,7 +105,7 @@ export class CloudAccountUi {
       await this.ui.tap(ON.text('放弃').inWindow(CLOUD_APP), 'confirm unfinished course discard');
     }
     if (!await this.ui.driver.findComponent(ON.id('tab-3').inWindow(CLOUD_APP))) {
-      await this.ui.tap(ON.type('Button').text('‹ 返回').inWindow(CLOUD_APP), 'normal page return');
+      await this.ui.tap(ON.id('header-back').inWindow(CLOUD_APP), 'normal page return');
     }
     await this.ui.required(ON.id('tab-3').inWindow(CLOUD_APP), 'main navigation restored');
   }

@@ -141,7 +141,7 @@ class NativeSystemUi {
       throw new Error('Native course editor remained after bounded normal cancellation');
     }
     if (!await this.ui.driver.findComponent(ON.id('tab-0').inWindow(NATIVE_APP))) {
-      await this.ui.tap(ON.text('‹ 返回').inWindow(NATIVE_APP), 'normal native test page return');
+      await this.ui.tap(ON.id('header-back').inWindow(NATIVE_APP), 'normal native test page return');
     }
     await this.ui.tab(0);
   }

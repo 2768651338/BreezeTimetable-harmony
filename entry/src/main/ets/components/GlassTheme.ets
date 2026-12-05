@@ -101,6 +101,31 @@ export class GlassButton implements AttributeModifier<ButtonAttribute> {
   applyDisabledAttribute(instance: ButtonAttribute): void { instance.opacity(0.45); }
 }
 
+// Android's GlassOutlinedButton: the same glass shell as GlassButton but kept as
+// the lower-emphasis slot — field tint instead of the primary film, and the
+// accent colour for the label so one screen never shows two competing CTAs.
+export class GlassOutlinedButton implements AttributeModifier<ButtonAttribute> {
+  private dark: boolean;
+  constructor(dark: boolean) {
+    this.dark = dark;
+  }
+
+  applyNormalAttribute(instance: ButtonAttribute): void {
+    new GlassMaterial(this.dark, false, GlassTheme.field(this.dark)).applyNormalAttribute(instance);
+    // Android's outlined slot paints its label with colorScheme.primary
+    // (#3C77BA light / #4C7DD8 dark). Match it so both clients read the same.
+    instance.opacity(1).outlineWidth(0).fontColor(this.dark ? '#4C7DD8' : '#3C77BA');
+  }
+
+  applyFocusedAttribute(instance: ButtonAttribute): void {
+    instance.shadow(GlassTheme.focus(this.dark)).outlineWidth(1).outlineColor(GlassTheme.accent(this.dark)).outlineRadius(18);
+  }
+  applyPressedAttribute(instance: ButtonAttribute): void {
+    instance.backgroundColor(this.dark ? '#193C77BA' : '#22FFFFFF');
+  }
+  applyDisabledAttribute(instance: ButtonAttribute): void { instance.opacity(0.45); }
+}
+
 // Dense course content uses the same tint + sheen approach as Android's
 // glassContent. Reserve backdrop sampling for the surrounding glass panels;
 // overlapping cards must occlude each other without recursive text sampling.

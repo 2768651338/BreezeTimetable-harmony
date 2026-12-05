@@ -32,7 +32,8 @@ import { WeekPager } from '../components/WeekPager';
 import { HomeGlassTabs } from '../components/HomeGlassTabs';
 import { WidgetDisplayConfig, WidgetDisplayPreference } from '../services/WidgetDisplayPreference';
 import { TimetableCourseCard } from '../components/TimetableCourseCard';
-import { GlassTheme, GlassBackground, GlassMaterial, GlassButton, GlassInput, GlassToggle, GlassSlider } from '../components/GlassTheme';
+import { GlassTheme, GlassBackground, GlassMaterial, GlassButton, GlassOutlinedButton, GlassInput, GlassToggle, GlassSlider } from '../components/GlassTheme';
+import { LoginBrandTile } from '../components/LoginVisuals';
 import { FlowLightBand, GlassNoise, AxisRail } from '../components/FlowGlassViews';
 import { FlowGlass } from '../components/FlowGlass';
 import { TimetableHeader } from '../components/TimetableHeader';
@@ -78,8 +79,11 @@ struct Index {
   @State account: string = '';
   @State password: string = '';
   @State focusedInput: string = '';
-  @State sms: boolean = false;
+  // 默认使用短信验证码登录：未注册的手机号验证通过后由服务端自动注册。
+  @State sms: boolean = true;
   @State loginAgreed: boolean = false;
+  // 登录页「更多登录方式」的展开态：与安卓端底部抽屉同构，这里用页内展开。
+  @State loginMoreOpen: boolean = false;
   // 教务导入被登录拦住后，登录成功要自动续上。
   @State pendingEduImport: boolean = false;
   @State clockLocked: boolean = false;
@@ -960,8 +964,8 @@ struct Index {
   courseDetails() {
     Column({ space: 14 }) {
       Row({ space: 12 }) {
-        Button('‹ 返回').type(ButtonType.Normal).height(44).backgroundColor(Color.Transparent)
-          .fontColor(this.accent()).fontWeight(this.dark ? 360 : 400)
+        Button() { Image($r('app.media.layout_back')).width(22).height(22).fillColor(this.accent()) }
+          .id('course-detail-back').width(44).height(44).backgroundColor(Color.Transparent)
           .accessibilityText('返回课表').onClick((): void => this.closeCourseDetails())
         Column({ space: 4 }) {
           Text(this.detailPartner ? `${this.partnerLabel()}的课程 · 只读` : '课程详情').fontSize(12).fontColor(this.accent()).fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true })
@@ -1213,8 +1217,8 @@ struct Index {
   header() {
     if (this.page || this.tab !== 0) {
       Row() {
-        Button('返回').id('header-back').type(ButtonType.Normal).width(64).height(44).padding(0)
-          .backgroundColor(Color.Transparent).fontColor(this.accent()).fontSize(13).fontWeight(this.dark ? 460 : 500)
+        Button() { Image($r('app.media.layout_back')).width(22).height(22).fillColor(this.accent()) }
+          .id('header-back').width(44).height(44).backgroundColor(Color.Transparent).accessibilityText('返回')
           .enabled(!this.busy).onClick((): void => { this.onBackPress(); })
         Text(this.headerTitle()).id('page-title').fontSize(17).layoutWeight(1).maxLines(1)
           .fontWeight(this.dark ? 660 : 700, { enableVariableFontWeight: true }).fontColor(this.ink())
@@ -1448,18 +1452,53 @@ struct Index {
     }.layoutWeight(1)
   }
 
+  /**
+   * 登录页底部圆形入口：与安卓端 RoundEntry 同构。
+   *
+   * 两种画法：系统图标（SVG）铺纯色圆底并染白；[bitmap] 为真时改成位图整圆
+   * 铺满（Cover + 圆形裁切），交给图标自带的底色与图形说话，不再叠色块。
+   */
+  @Builder
+  loginEntry(color: string, icon: Resource, label: string, click: () => void, enabled: boolean = true, bitmap: boolean = false) {
+    Column({ space: 8 }) {
+      Button() {
+        if (bitmap) {
+          Image(icon).width('100%').height('100%').objectFit(ImageFit.Cover).accessibilityLevel('no')
+        } else {
+          Image(icon).width(22).height(22).fillColor('#FFFFFF').accessibilityLevel('no')
+        }
+      }
+      .width(54)
+      .height(54)
+      .type(ButtonType.Normal)
+      .borderRadius(27)
+      .clip(true)
+      .padding(0)
+      .backgroundColor(bitmap ? Color.Transparent : color)
+      .opacity(enabled ? 1 : 0.4)
+      .enabled(enabled)
+      .accessibilityText(label)
+      .onClick((): void => { click(); })
+      Text(label).fontSize(11).fontColor(this.muted()).fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true })
+    }
+    .width(76)
+    .alignItems(HorizontalAlign.Center)
+  }
+
   @Builder
   accountPage() {
     Scroll() {
       Column({ space: 16 }) {
         if (!this.session.token) {
-          Text('使用云枢校园账号登录').fontSize(20).fontWeight(this.dark ? 560 : 600, { enableVariableFontWeight: true }).fontColor(this.ink())
-          Text('登录用于云端备份、恢复和教务服务。本地课表可独立使用。').fontSize(14).fontColor(this.muted()).fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true })
-          Row({ space: 12 }) {
-            Button('密码登录').layoutWeight(1).attributeModifier(new GlassButton(this.dark, !this.sms)).fontWeight(this.dark ? 360 : 400).onClick((): void => { this.sms = false; this.password = ''; })
-            Button('短信登录').layoutWeight(1).attributeModifier(new GlassButton(this.dark, this.sms)).fontWeight(this.dark ? 360 : 400).onClick((): void => { this.sms = true; this.password = ''; })
-          }
-          TextInput({ text: this.account, placeholder: this.sms ? '中国大陆手机号' : '用户名' }).id('login-account').height(52).attributeModifier(new GlassInput(this.dark, this.focusedInput === 'login-account')).fontWeight(this.dark ? 360 : 400).fontFeature('"tnum" 1').onChange((v: string): void => { this.account = v; })
+          Column({ space: 0 }) {
+            LoginBrandTile({ tileSize: 92 })
+          }.width('100%').alignItems(HorizontalAlign.Center)
+          Column({ space: 12 }) {
+            Row({ space: 12 }) {
+              Button('密码登录').layoutWeight(1).attributeModifier(new GlassButton(this.dark, !this.sms)).fontWeight(this.dark ? 360 : 400).onClick((): void => { this.sms = false; this.password = ''; })
+              Button('短信登录').layoutWeight(1).attributeModifier(new GlassButton(this.dark, this.sms)).fontWeight(this.dark ? 360 : 400).onClick((): void => { this.sms = true; this.password = ''; })
+            }
+            TextInput({ text: this.account, placeholder: this.sms ? '中国大陆手机号' : '用户名' }).id('login-account').height(52).attributeModifier(new GlassInput(this.dark, this.focusedInput === 'login-account')).fontWeight(this.dark ? 360 : 400).fontFeature('"tnum" 1').onChange((v: string): void => { this.account = v; })
             .onEditChange((editing: boolean): void => this.fieldFocus('login-account', editing))
             .onFocus((): void => this.fieldFocus('login-account', true)).onBlur((): void => this.fieldFocus('login-account', false))
           TextInput({ text: this.password, placeholder: this.sms ? '六位短信验证码' : '密码' }).id('login-password').height(52).attributeModifier(new GlassInput(this.dark, this.focusedInput === 'login-password')).fontWeight(this.dark ? 360 : 400).fontFeature('"tnum" 1').type(this.sms ? InputType.Number : InputType.Password).onChange((v: string): void => { this.password = v; })
@@ -1500,6 +1539,43 @@ struct Index {
               }
             });
           })
+          }.width('100%').padding({ left: 16, right: 16, top: 16, bottom: 16 }).borderRadius(20)
+            .attributeModifier(new GlassMaterial(this.dark))
+          // 次入口：本机号码一键登录，位于登录按钮下方，做描边次按钮，让登录保持唯一主按钮。
+          // 鸿蒙端暂未接入吉验 SDK，按下时如实提示，绝不伪造登录成功。
+          Button('本机号码一键登录').id('login-one-tap').width('100%').height(48)
+            .type(ButtonType.Normal).borderRadius(24).fontSize(15)
+            .attributeModifier(new GlassOutlinedButton(this.dark))
+            .fontWeight(this.dark ? 460 : 500)
+            .enabled(!this.busy)
+            .accessibilityText('本机号码一键登录')
+            .onClick((): void => { this.message = '本机号码一键登录仅在安卓端提供，请使用下方账号或短信登录'; })
+          Text('其他登录方式').fontSize(12).fontColor(this.muted())
+            .fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true }).margin({ top: 10 })
+          Row({ space: 20 }) {
+            this.loginEntry('#54CCE4', $r('app.media.layout_bell'), '短信', (): void => {
+              this.sms = true;
+              this.password = '';
+            }, !this.busy)
+            this.loginEntry('#3C77BA', $r('app.media.yunshu_campus_logo'), '云枢校园', (): void => {
+              this.message = '云枢校园 App 授权登录仅在安卓端提供，请使用账号或短信登录';
+            }, !this.busy, true)
+            this.loginEntry('#0A72F0', $r('app.media.layout_menu'), '更多', (): void => {
+              this.loginMoreOpen = !this.loginMoreOpen;
+            }, !this.busy)
+          }.justifyContent(FlexAlign.Center).margin({ top: 4 })
+          if (this.loginMoreOpen) {
+            Column({ space: 10 }) {
+              Button('账号密码登录').width('100%').height(44).type(ButtonType.Normal).borderRadius(14)
+                .attributeModifier(new GlassButton(this.dark, !this.sms)).fontWeight(this.dark ? 360 : 400)
+                .onClick((): void => { this.sms = false; this.password = ''; this.loginMoreOpen = false; })
+              Button('短信验证码登录').width('100%').height(44).type(ButtonType.Normal).borderRadius(14)
+                .attributeModifier(new GlassButton(this.dark, this.sms)).fontWeight(this.dark ? 360 : 400)
+                .onClick((): void => { this.sms = true; this.password = ''; this.loginMoreOpen = false; })
+              Text('登录即表示同意《用户协议》与《隐私政策》。').fontSize(11).fontColor(this.muted())
+                .fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true })
+            }.width('100%').padding(16).borderRadius(18).attributeModifier(new GlassMaterial(this.dark))
+          }
         } else {
           Text(this.session.name || '云枢账号').fontSize(24).fontWeight(this.dark ? 560 : 600, { enableVariableFontWeight: true }).fontColor(this.ink())
           Text(`UID ${this.session.uid}`).fontSize(13).fontColor(this.muted()).fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true }).fontFeature('"tnum" 1')

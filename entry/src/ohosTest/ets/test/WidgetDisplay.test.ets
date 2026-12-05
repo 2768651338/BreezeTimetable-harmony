@@ -23,7 +23,7 @@ export default function widgetDisplayTest(): void {
       const open = async (): Promise<void> => {
         await delegator.startAbility({ bundleName: 'com.yunshu.timetable', moduleName: 'entry', abilityName: 'EntryAbility' });
         await ui.required(ON.id('page-title'), 'foreground app header after normal activation');
-        if (await ui.driver.findComponent(ON.id('page-title').text('桌面课表卡片'))) { await ui.tap(ON.type('Button').text('‹ 返回'), 'normal observed widget return'); }
+        if (await ui.driver.findComponent(ON.id('page-title').text('桌面课表卡片'))) { await ui.tap(ON.id('header-back'), 'normal observed widget return'); }
         await ui.required(ON.id('tab-0'), 'normal app for widget observation'); await ui.tab(3);
         await ui.tap(ON.text('桌面课表卡片'), 'normal observed widget settings');
       };
@@ -48,7 +48,7 @@ export default function widgetDisplayTest(): void {
       } finally {
         await open(); await ui.tap(ON.id(`widget-mode-${original.smallMode}`), 'restore actual original small-card mode');
         await ui.required(ON.id('status-message').text('桌面卡片设置已保存'), 'original effective mode restored');
-        await ui.tap(ON.type('Button').text('‹ 返回'), 'normal observed settings return'); await ui.tab(0);
+        await ui.tap(ON.id('header-back'), 'normal observed settings return'); await ui.tab(0);
         const restored = WidgetDisplayPreference.read(context);
         if (restored.smallMode !== original.smallMode || restored.maxCourses !== original.maxCourses || await prefs.get('data', '') !== raw || JSON.stringify(await SessionVault.read()) !== vault) { throw new Error('Observation changed actual saved business, Vault or original effective display preferences'); }
       }
@@ -80,7 +80,7 @@ export default function widgetDisplayTest(): void {
           if (await ui.driver.waitForComponent(ON.text('放弃本次编辑？'), 1000)) { await ui.tap(ON.text('放弃'), 'discard only this unfinished acceptance course draft'); }
         }
         await ui.required(ON.id('page-title'), 'foreground app header after unfinished owned draft handling');
-        if (await ui.driver.findComponent(ON.id('page-title').text('桌面课表卡片'))) { await ui.tap(ON.type('Button').text('‹ 返回'), 'normal widget settings return'); }
+        if (await ui.driver.findComponent(ON.id('page-title').text('桌面课表卡片'))) { await ui.tap(ON.id('header-back'), 'normal widget settings return'); }
         await ui.required(ON.id('tab-0'), 'normal app navigation'); await ui.tab(0);
       };
       const settings = async (): Promise<void> => {

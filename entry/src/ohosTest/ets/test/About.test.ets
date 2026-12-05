@@ -31,7 +31,7 @@ async function actualPublicData(): Promise<Record<string, Object>> {
 
 async function aboutSettings(ui: LocalOnlyUi): Promise<void> {
   if (await ui.driver.findComponent(ON.id('about-panel').inWindow(ABOUT_APP))) {
-    await ui.tap(ON.type('Button').text('‹ 返回').inWindow(ABOUT_APP), 'normal About return');
+    await ui.tap(ON.id('header-back').inWindow(ABOUT_APP), 'normal About return');
   }
   await ui.required(ON.id('tab-3').inWindow(ABOUT_APP), 'actual settings navigation after About');
   await ui.tab(3);
