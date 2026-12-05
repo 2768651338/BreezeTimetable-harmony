@@ -30,6 +30,8 @@ export struct ExamGrid {
   @Prop dark: boolean = false;
   @Prop spacing: number = 4;
   @Prop rowHeight: number = 76;
+  /** 滚动信号：正数向上、负数向下，首页据此收起切换栏。 */
+  onScroll: (offsetY: number) => void = (): void => {};
   onManage: () => void = () => {};
   private ink(): string { return GlassTheme.ink(this.dark); }
   private muted(): string { return GlassTheme.muted(this.dark); }
@@ -90,6 +92,7 @@ export struct ExamGrid {
           })
         }.width('100%').padding({ left: 8, right: 8, top: 2, bottom: 86 }).alignItems(VerticalAlign.Top)
       }.id('exam-week-grid').layoutWeight(1).width('100%')
+        .onDidScroll((_x: number, y: number, _state: ScrollState): void => { this.onScroll(y); })
     }.id('exam-grid-panel').width('100%').height('100%')
   }
 }

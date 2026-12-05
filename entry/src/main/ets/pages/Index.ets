@@ -12,6 +12,7 @@ import { AppUpdateService } from '../services/AppUpdateService';
 import { ReminderService } from '../services/ReminderService';
 import { CalendarService } from '../services/CalendarService';
 import { CalendarPlan } from '../services/CalendarPlan';
+import { AppEnvironment } from '../services/AppEnvironment';
 import { IcsFileService } from '../services/IcsFileService';
 import { ImageExporter } from '../services/ImageExporter';
 import { AlbumPhoto } from '../services/AlbumService';
@@ -27,6 +28,7 @@ import { AboutPanel } from '../components/AboutPanel';
 import { ShareCode } from '../services/ShareCode';
 import { ShareService } from '../services/ShareService';
 import { HomeViewPreference } from '../services/HomeViewPreference';
+import { HomeTabBarPreference } from '../services/HomeTabBarPreference';
 import { ExamGrid, ExamSummary } from '../components/ExamGrid';
 import { WeekPager } from '../components/WeekPager';
 import { HomeGlassTabs } from '../components/HomeGlassTabs';
@@ -64,6 +66,12 @@ struct Index {
   @State homeView: string = 'class';
   @State homeViewError: string = '';
   private homeViewPersisted: boolean = false;
+  /** 底部「上课 / 考试」切换栏：手动收起是持久偏好，自动收起只是临时隐藏。 */
+  @State homeTabBarVisible: boolean = true;
+  @State homeTabBarAutoHidden: boolean = false;
+  private homeTabBarAccum: number = 0;
+  /** 由「切换栏已隐藏」提示直接跳进显示设置时置位：返回键一步回课表。 */
+  private settingsShortcut: boolean = false;
   @State showWeeks: boolean = false;
   @State settingsSection: string = 'menu';
   @State gridHeight: number = 600;
@@ -214,7 +222,10 @@ struct Index {
     if (this.showWeeks) { this.showWeeks = false; return true; }
     if (this.tab !== 0) {
       this.navigate((): void => {
-        if (this.tab === 3 && this.settingsSection !== 'menu') { this.settingsSection = this.settingsParent(); }
+        // 从「切换栏已隐藏」提示跳进来的设置页，返回键直接回课表，
+        // 不再逐级退出显示设置 → 课表设置 → 设置首页。
+        if (this.tab === 3 && this.settingsShortcut) { this.settingsShortcut = false; this.tab = 0; }
+        else if (this.tab === 3 && this.settingsSection !== 'menu') { this.settingsSection = this.settingsParent(); }
         else { this.tab = 0; }
       });
       return true;
@@ -313,6 +324,8 @@ struct Index {
       this.applyTheme(this.data.settings.themeMode);
       try { this.homeView = await HomeViewPreference.read(this.context()); this.homeViewPersisted = true; }
       catch (error) { this.homeViewError = (error as Error).message; }
+      try { this.homeTabBarVisible = await HomeTabBarPreference.read(this.context()); }
+      catch (_) { this.homeTabBarVisible = true; }
       try { this.widgetDisplay = WidgetDisplayPreference.read(this.context()); }
       catch (error) { this.widgetDisplayError = (error as Error).message; }
       this.ready = true;
@@ -655,6 +668,51 @@ struct Index {
     this.message = '已复制到剪贴板';
   }
 
+  /** 打开协议类外链；协议校验与 AboutPanel 的 onOpen 保持一致，失败时提示而不是静默。 */
+  private openLegalDoc(address: string): void {
+    this.run(async (): Promise<void> => {
+      const target = new url.URL(address);
+      if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password) { throw new Error('链接地址无效'); }
+      try {
+        await this.context().startAbility({ action: 'ohos.want.action.viewData', uri: address, entities: ['entity.system.browsable'] });
+      } catch (_) {
+        throw new Error('无法打开链接，请检查是否已安装浏览器，或复制 www.yuncampus.cn 后在浏览器打开');
+      }
+    });
+  }
+
+  /** 登录页的“登录即表示同意《用户协议》与《隐私政策》。”——两个书名号标题单独可点。 */
+  @Builder
+  legalConsentHint(fontSize: number) {
+    Text() {
+      Span('登录即表示同意').fontSize(fontSize).fontColor(this.muted())
+      Span('《用户协议》').fontSize(fontSize).fontColor(this.accent()).decoration({ type: TextDecorationType.Underline, color: this.accent() })
+        .onClick((): void => this.openLegalDoc(AppEnvironment.USER_AGREEMENT_URL))
+      Span('与').fontSize(fontSize).fontColor(this.muted())
+      Span('《隐私政策》').fontSize(fontSize).fontColor(this.accent()).decoration({ type: TextDecorationType.Underline, color: this.accent() })
+        .onClick((): void => this.openLegalDoc(AppEnvironment.PRIVACY_POLICY_URL))
+      Span('。').fontSize(fontSize).fontColor(this.muted())
+    }
+    .fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true })
+    .accessibilityText('登录即表示同意用户协议与隐私政策，可点开查看')
+  }
+
+  /** 勾选框右侧的“我已阅读并同意用户协议与隐私政策”，两个标题单独可点。 */
+  @Builder
+  legalConsentLabel(fontSize: number) {
+    Text() {
+      Span('我已阅读并同意').fontSize(fontSize).fontColor(this.muted())
+      Span('用户协议').fontSize(fontSize).fontColor(this.accent()).decoration({ type: TextDecorationType.Underline, color: this.accent() })
+        .onClick((): void => this.openLegalDoc(AppEnvironment.USER_AGREEMENT_URL))
+      Span('与').fontSize(fontSize).fontColor(this.muted())
+      Span('隐私政策').fontSize(fontSize).fontColor(this.accent()).decoration({ type: TextDecorationType.Underline, color: this.accent() })
+        .onClick((): void => this.openLegalDoc(AppEnvironment.PRIVACY_POLICY_URL))
+    }
+    .layoutWeight(1)
+    .fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true })
+    .accessibilityText('我已阅读并同意用户协议与隐私政策，可点开查看')
+  }
+
   private preview(next: AppData, partner: boolean = false): void { this.pending = next; this.partnerPreview = partner; this.previewWeek = currentWeek(next.settings); this.message = ''; }
 
   private importData(replace: boolean): void {
@@ -726,6 +784,51 @@ struct Index {
     this.run(async (): Promise<void> => {
       await HomeViewPreference.write(this.context(), mode); this.homeView = mode; this.homeViewPersisted = true; this.homeViewError = '';
     });
+  }
+
+  /** 切换栏当前是否收起：手动收起是持久态，自动收起只在滚动时临时生效。 */
+  private homeTabBarHidden(): boolean {
+    return !this.homeTabBarVisible || this.homeTabBarAutoHidden;
+  }
+
+  /** 手动收起：立刻收起并写偏好；自动收起的状态一并清掉，避免恢复时打架。 */
+  private hideHomeTabBar(): void {
+    if (!this.homeTabBarVisible) { return; }
+    this.homeTabBarVisible = false;
+    this.homeTabBarAutoHidden = false;
+    this.homeTabBarAccum = 0;
+    HomeTabBarPreference.write(this.context(), false).catch((err: Error): void => {
+      this.message = err.message;
+    });
+  }
+
+  /** 设置面板里的开关：重新显示时回到首页可见状态。 */
+  private setHomeTabBarVisible(visible: boolean): void {
+    if (this.homeTabBarVisible === visible) { return; }
+    this.homeTabBarVisible = visible;
+    this.homeTabBarAutoHidden = false;
+    this.homeTabBarAccum = 0;
+    HomeTabBarPreference.write(this.context(), visible).catch((err: Error): void => {
+      this.message = err.message;
+    });
+  }
+
+  /**
+   * 首页滚动信号：向下滚（yOffset 为负）累计 40vp 收起，向上滚恢复。
+   * 与 Android 端同一套阈值和方向语义，两端手感保持一致。
+   */
+  private onHomeScroll(offsetY: number): void {
+    const threshold: number = 40;
+    if (!this.homeTabBarVisible) { return; }
+    if (this.homeTabBarAutoHidden) {
+      if (offsetY <= 0) { this.homeTabBarAccum = 0; return; }
+      this.homeTabBarAccum += offsetY;
+      if (this.homeTabBarAccum >= threshold) { this.homeTabBarAccum = 0; this.homeTabBarAutoHidden = false; }
+      return;
+    }
+    if (offsetY >= 0) { this.homeTabBarAccum = 0; return; }
+    this.homeTabBarAccum += -offsetY;
+    if (this.homeTabBarAccum >= threshold) { this.homeTabBarAccum = 0; this.homeTabBarAutoHidden = true; }
   }
 
   private partnerSessionKey(session: AuthSession = this.store.auth()): string {
@@ -1065,6 +1168,8 @@ struct Index {
   }
 
   private openSettings(section: string = 'menu'): void {
+    // 除「切换栏已隐藏」提示外，任何入口都按多级返回走。
+    this.settingsShortcut = false;
     this.navigate((): void => { this.tab = 3; this.settingsSection = section; this.showWeeks = false; this.message = ''; });
   }
 
@@ -1277,8 +1382,12 @@ struct Index {
   @Builder
   timetable() {
     HomeGlassTabs({ mode: this.homeView, dark: this.dark, interactive: !this.busy,
+      hideable: true, hidden: this.homeTabBarHidden(), manualHidden: !this.homeTabBarVisible,
+      reduceMotion: this.reduceMotion,
       content: (): void => { this.timetableContent(); },
-      onSelect: (mode: string): void => { this.setHomeView(mode); }
+      onSelect: (mode: string): void => { this.setHomeView(mode); },
+      onManualHide: (): void => { this.hideHomeTabBar(); },
+      onOpenSettings: (): void => { this.openSettings('display'); this.settingsShortcut = true; }
     }).layoutWeight(1).width('100%')
   }
 
@@ -1325,6 +1434,7 @@ struct Index {
   timetableWeek(week: number) {
     if (this.homeView === 'exam') {
       ExamGrid({ data: this.data, week: week, dark: this.dark, spacing: this.rowSpacing(), rowHeight: this.rowHeight(),
+        onScroll: (offsetY: number): void => { this.onHomeScroll(offsetY); },
         onManage: (): void => { this.navigate((): void => { this.tab = 1; }); } }).layoutWeight(1).enabled(!this.busy)
     } else {
       Stack({ alignContent: Alignment.TopStart }) {
@@ -1372,6 +1482,7 @@ struct Index {
             if (Number.isFinite(w) && w > 0 && Math.abs(w - this.gridWidth) > 0.5) { this.gridWidth = w; }
           })
         }.id('course-week-grid').layoutWeight(1).width('100%')
+          .onDidScroll((_x: number, y: number, _state: ScrollState): void => { this.onHomeScroll(y); })
       }.layoutWeight(1).width('100%')
       if (!(this.partnerView ? this.partnerCourses : this.data.courses).length) {
         Text(this.partnerView ? `${this.partnerLabel()}当前没有共享课程` : '点击空白节次添加课程，也可以导入已有课表').fontSize(12).fontColor(this.muted()).fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true }).padding(12)
@@ -1455,18 +1566,14 @@ struct Index {
   /**
    * 登录页底部圆形入口：与安卓端 RoundEntry 同构。
    *
-   * 两种画法：系统图标（SVG）铺纯色圆底并染白；[bitmap] 为真时改成位图整圆
-   * 铺满（Cover + 圆形裁切），交给图标自带的底色与图形说话，不再叠色块。
+   * 三个入口都按「整圆成品图」呈现（真 App 图标或自绘徽章），统一走位图整圆铺满
+   * （Cover + 圆形裁切），不再有「纯色圆底 + 白色线框图标」的拼贴画法。
    */
   @Builder
-  loginEntry(color: string, icon: Resource, label: string, click: () => void, enabled: boolean = true, bitmap: boolean = false) {
+  loginEntry(icon: Resource, label: string, click: () => void, enabled: boolean = true) {
     Column({ space: 8 }) {
       Button() {
-        if (bitmap) {
-          Image(icon).width('100%').height('100%').objectFit(ImageFit.Cover).accessibilityLevel('no')
-        } else {
-          Image(icon).width(22).height(22).fillColor('#FFFFFF').accessibilityLevel('no')
-        }
+        Image(icon).width('100%').height('100%').objectFit(ImageFit.Cover).accessibilityLevel('no')
       }
       .width(54)
       .height(54)
@@ -1474,7 +1581,7 @@ struct Index {
       .borderRadius(27)
       .clip(true)
       .padding(0)
-      .backgroundColor(bitmap ? Color.Transparent : color)
+      .backgroundColor(Color.Transparent)
       .opacity(enabled ? 1 : 0.4)
       .enabled(enabled)
       .accessibilityText(label)
@@ -1509,8 +1616,7 @@ struct Index {
               .enabled(!this.busy).selectedColor(this.accent())
               .accessibilityText('我已阅读并同意用户协议与隐私政策')
               .onChange((selected: boolean): void => { this.loginAgreed = selected; })
-            Text('我已阅读并同意用户协议与隐私政策').layoutWeight(1).fontSize(13)
-              .fontColor(this.muted()).fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true })
+            this.legalConsentLabel(13)
           }.width('100%').alignItems(VerticalAlign.Center)
           if (this.sms) {
             Button(this.cooldown > 0 ? `${this.cooldown} 秒后重新获取` : '获取验证码').id('login-sms-send').fontWeight(this.dark ? 360 : 400).enabled(!this.busy && this.cooldown === 0).onClick((): void => { this.run(async (): Promise<void> => { if (!this.loginAgreed) { throw new Error('请先阅读并同意用户协议和隐私政策'); } await this.cloud.sendSmsCode(this.account); this.cooldown = 60; this.message = '验证码已发送'; }); })
@@ -1553,14 +1659,14 @@ struct Index {
           Text('其他登录方式').fontSize(12).fontColor(this.muted())
             .fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true }).margin({ top: 10 })
           Row({ space: 20 }) {
-            this.loginEntry('#54CCE4', $r('app.media.layout_bell'), '短信', (): void => {
+            this.loginEntry($r('app.media.login_entry_sms'), '短信', (): void => {
               this.sms = true;
               this.password = '';
             }, !this.busy)
-            this.loginEntry('#3C77BA', $r('app.media.yunshu_campus_logo'), '云枢校园', (): void => {
+            this.loginEntry($r('app.media.yunshu_campus_logo'), '云枢校园', (): void => {
               this.message = '云枢校园 App 授权登录仅在安卓端提供，请使用账号或短信登录';
-            }, !this.busy, true)
-            this.loginEntry('#0A72F0', $r('app.media.layout_menu'), '更多', (): void => {
+            }, !this.busy)
+            this.loginEntry($r('app.media.login_entry_more'), '更多', (): void => {
               this.loginMoreOpen = !this.loginMoreOpen;
             }, !this.busy)
           }.justifyContent(FlexAlign.Center).margin({ top: 4 })
@@ -1572,8 +1678,7 @@ struct Index {
               Button('短信验证码登录').width('100%').height(44).type(ButtonType.Normal).borderRadius(14)
                 .attributeModifier(new GlassButton(this.dark, this.sms)).fontWeight(this.dark ? 360 : 400)
                 .onClick((): void => { this.sms = true; this.password = ''; this.loginMoreOpen = false; })
-              Text('登录即表示同意《用户协议》与《隐私政策》。').fontSize(11).fontColor(this.muted())
-                .fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true })
+              this.legalConsentHint(11)
             }.width('100%').padding(16).borderRadius(18).attributeModifier(new GlassMaterial(this.dark))
           }
         } else {
@@ -1832,6 +1937,10 @@ struct Index {
                 this.settingsEntry('学期设置', '开学日期 · 总周数 · 学年学期', 'semester')
                 this.settingsEntry('上课时间', '多套节次时间模板管理', 'schedule')
                 this.settingsEntry('显示设置', '课程卡内容 · 时间轴 · 格子间距', 'display')
+                // 切换栏手动收起后，这里是进入 / 离开考试视图的唯一入口。
+                this.action(this.homeView === 'exam' ? '上课视图' : '考试安排',
+                  this.homeView === 'exam' ? '返回上课视图（切换栏隐藏时也从这里返回）' : '切换到考试视图（切换栏隐藏时也从这里进入）',
+                  (): void => { this.setHomeView(this.homeView === 'exam' ? 'class' : 'exam'); this.navigate((): void => { this.tab = 0; }); })
               }
               if (this.settingsSection === 'appearance') {
                 this.settingsEntry('主题换肤', '跟随系统 · 浅色 · 深色', 'theme')
@@ -1893,6 +2002,15 @@ struct Index {
                 Text(`课程间距 ${Math.round(this.gridSpacing)}`).fontSize(13).fontFeature('"tnum" 1').fontColor(this.muted()).fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true })
                 Slider({ value: this.gridSpacing, min: 0, max: 20, step: 1 }).width('100%').attributeModifier(new GlassSlider(this.dark)).enabled(!this.busy && !this.settingsDirty)
                   .onChange((value: number, mode: SliderChangeMode): void => { this.gridSpacing = value; if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) { this.saveAppearance(); } })
+                Row({ space: 12 }) {
+                  Column({ space: 4 }) {
+                    Text('显示底部「上课 / 考试」切换栏').fontSize(13).fontColor(this.ink()).fontWeight(this.dark ? 380 : 420, { enableVariableFontWeight: true })
+                    Text('手动收起切换栏后，可在这里重新显示').fontSize(11).fontColor(this.muted()).fontWeight(this.dark ? 340 : 380, { enableVariableFontWeight: true })
+                  }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+                  Toggle({ type: ToggleType.Switch, isOn: this.homeTabBarVisible }).id('settings-home-tab-bar-visible')
+                    .attributeModifier(new GlassToggle(this.dark))
+                    .onChange((isOn: boolean): void => { this.setHomeTabBarVisible(isOn); })
+                }.width('100%').padding({ top: 8 }).alignItems(VerticalAlign.Center)
                 }
               }.padding(18).width('100%').alignItems(HorizontalAlign.Start).borderRadius(20).attributeModifier(new GlassMaterial(this.dark))
               }
