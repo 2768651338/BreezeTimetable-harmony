@@ -313,7 +313,7 @@ struct EduImport {
     const session = AppStore.shared().auth();
     const school: EduSchool = EDU_SCHOOLS[this.schoolIndex];
     const local = !this.aiMode && school.id === 'guat';
-    if (!local && !session.token) { this.message = '请先返回「设置 → 云枢账号」登录后再解析'; return; }
+    if (!local && !session.token) { this.message = '请先返回「设置 → 晚风账号」登录后再解析'; return; }
     this.busy = true;
     this.message = this.aiMode ? '正在读取课表文字并等待云端 AI 识别…' : '正在读取并解析当前页面的课表…';
     const generation = this.generation;

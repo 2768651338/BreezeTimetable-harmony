@@ -3,7 +3,7 @@ import { pasteboard } from '@kit.BasicServicesKit';
 import { window } from '@kit.ArkUI';
 import { AppData, AuthSession, Course, Exam, PartnerRelation, SectionTime, ScheduleTemplate, COURSE_COLORS, defaultData, cloneData, currentWeek, weekDates, dateText, termStatus, conflicts, mergeExams } from '../model/Models';
 import { AppStore } from '../services/AppStore';
-import { AppConfig, CloudService, CloudError } from '../services/CloudService';
+import { AppConfig, AppIntegrations, CloudService, CloudError, EmailBinding } from '../services/CloudService';
 import { url } from '@kit.ArkTS';
 import { SnapshotCodec } from '../services/SnapshotCodec';
 import { FileService } from '../services/FileService';
@@ -106,6 +106,16 @@ struct Index {
   @State appName: string = '晚风课表';
   @State description: string = '课程与考试，安排得刚刚好。';
   @State appConfig: AppConfig = new AppConfig();
+  // 邮箱绑定：后台未开启邮件通道时入口整块隐藏，绑定点开走页内表单。
+  @State emailBound: boolean = false;
+  @State emailVerified: boolean = false;
+  @State emailAddress: string = '';
+  @State emailBindingDirty: boolean = false;
+  @State emailBindingMessage: string = '';
+  @State emailBindingOpen: boolean = false;
+  @State emailDraft: string = '';
+  @State emailCode: string = '';
+  @State emailCooldown: number = 0;
   @State pending: AppData | undefined = undefined;
   @State partnerPreview: boolean = false;
   @State partnerRelation: PartnerRelation | undefined = undefined;
@@ -153,6 +163,83 @@ struct Index {
   private muted(): string { return GlassTheme.muted(this.dark); }
   private accent(): string { return GlassTheme.accent(this.dark); }
 
+  /** 第三方集成能力位：服务端没下发时按编译期常量回退，避免老服务端把入口全关掉。 */
+  private integrations(): AppIntegrations {
+    const config = this.appConfig.integrations;
+    if (config.managed) { return config; }
+    return AppIntegrations.compileTimeFallback();
+  }
+
+  private smsConfigured(): boolean { return this.integrations().sms; }
+
+  private mailConfigured(): boolean { return this.integrations().mail; }
+
+  /** 拉取邮箱绑定状态；未登录或后台关闭邮件通道时静默跳过。 */
+  private async refreshEmailBinding(): Promise<void> {
+    const session = this.store.auth();
+    if (!session.token || !this.mailConfigured()) { this.emailBindingDirty = false; return; }
+    try {
+      const status = await this.cloud.fetchEmailBinding(session);
+      this.checkSession(session);
+      this.emailBound = status.bound;
+      this.emailVerified = status.verified;
+      this.emailAddress = status.email;
+      this.emailBindingDirty = true;
+      this.emailBindingMessage = status.bound ? '已绑定' : '尚未绑定';
+    } catch (_) {
+      // 读取失败不打断设置页，保留上一次已知状态。
+      this.emailBindingDirty = true;
+    }
+  }
+
+  /** 打开云同步页：顺带刷新邮箱绑定状态，失败不阻塞页面。 */
+  private openAccountPage(): void {
+    this.page = 'account';
+    this.run(async (): Promise<void> => { await this.refreshEmailBinding(); });
+  }
+
+  private openEmailBinding(): void {
+    if (this.emailBound) {
+      this.message = `当前已绑定 ${this.emailAddress}，重新绑定会替换原邮箱`;
+    }
+    this.emailDraft = this.emailBound ? this.emailAddress : '';
+    this.emailCode = '';
+    this.emailBindingOpen = true;
+  }
+
+  /** 发送邮箱验证码：倒计时按服务端下发的重发间隔走，不写死 60 秒。 */
+  private sendEmailCode(): void {
+    this.run(async (): Promise<void> => {
+      const session = this.store.auth();
+      const seconds = await this.cloud.sendEmailCode(session, this.emailDraft);
+      this.checkSession(session);
+      this.emailCooldown = Math.max(10, Math.min(seconds, 600));
+      this.message = '验证码已发送至该邮箱';
+    });
+  }
+
+  private bindEmail(): void {
+    this.run(async (): Promise<void> => {
+      const session = this.store.auth();
+      await this.cloud.bindEmail(session, this.emailDraft, this.emailCode);
+      this.checkSession(session);
+      this.emailBindingOpen = false;
+      this.emailCode = '';
+      this.message = '邮箱绑定成功';
+      await this.refreshEmailBinding();
+    });
+  }
+
+  private unbindEmail(): void {
+    this.run(async (): Promise<void> => {
+      const session = this.store.auth();
+      await this.cloud.unbindEmail(session);
+      this.checkSession(session);
+      this.message = '邮箱已解绑';
+      await this.refreshEmailBinding();
+    });
+  }
+
   private fieldFocus(id: string, editing: boolean): void {
     if (editing) { this.focusedInput = id; }
     else if (this.focusedInput === id) { this.focusedInput = ''; }
@@ -163,7 +250,7 @@ struct Index {
     this.reduceMotion = MotionPrefs.reduceMotion();
     this.stopMotionWatch = MotionPrefs.observe((reduce: boolean): void => { this.reduceMotion = reduce; });
     this.load();
-    this.timer = setInterval((): void => { if (this.cooldown > 0) { this.cooldown -= 1; } }, 1000);
+    this.timer = setInterval((): void => { if (this.cooldown > 0) { this.cooldown -= 1; } if (this.emailCooldown > 0) { this.emailCooldown -= 1; } }, 1000);
   }
 
   aboutToDisappear(): void {
@@ -254,7 +341,7 @@ struct Index {
     this.pendingEduImport = true;
     AlertDialog.show({
       title: '需要登录',
-      message: '教务导入需要登录云枢账号，登录后才能解析并保存课表。登录成功后会自动继续进入教务导入。',
+      message: '教务导入需要登录晚风账号，登录后才能解析并保存课表。登录成功后会自动继续进入教务导入。',
       primaryButton: { value: '去登录', action: (): void => { this.page = 'account'; } },
       secondaryButton: { value: '取消', action: (): void => { this.pendingEduImport = false; } }
     });
@@ -887,7 +974,7 @@ struct Index {
   private async checkedPartnerRelation(): Promise<PartnerRelation> {
     const session = this.store.auth();
     const key = this.partnerSessionKey(session);
-    if (!key) { throw new Error('请先登录云枢账号'); }
+    if (!key) { throw new Error('请先登录晚风账号'); }
     if (this.partnerRelationSession !== key) { await this.refreshPartnerRelation(true, true); }
     this.checkSession(session);
     const relation = this.partnerRelation;
@@ -1011,7 +1098,7 @@ struct Index {
    */
   private actionIcon(label: string): Resource {
     if (label.includes('自动云备份') || label.includes('备份到云端') || label.includes('使用本地覆盖云端')
-      || label.includes('从云端恢复') || label.includes('云枢账号') || label.includes('云同步与备份')) {
+      || label.includes('从云端恢复') || label.includes('晚风账号') || label.includes('云同步与备份')) {
       return $r('app.media.layout_cloud');
     }
     if (label.includes('口令') || label.includes('分享链接') || label.includes('伙伴课表')) {
@@ -1129,15 +1216,15 @@ struct Index {
 
   private actionDetail(key: string, fallback: string): string {
     if (key === '备份到云端') { return this.data.settings.cloudUpdatedAt ? '使用版本校验保护已有云端数据' : '将本地课程与作息保存到云端'; }
-    if (key === '云枢账号') { return this.session.token ? this.session.name : '登录云枢校园账号'; }
-    if (key === '云枢账号与云备份') { return this.session.token ? this.session.name : '登录、备份与恢复'; }
+    if (key === '晚风账号') { return this.session.token ? this.session.name : '登录晚风账号'; }
+    if (key === '晚风账号与云备份') { return this.session.token ? this.session.name : '登录、备份与恢复'; }
     if (key === '导出完整课表图片') { return `第 ${this.week} 周 · 包含全部节次与课程明细`; }
     return fallback;
   }
 
   private headerTitle(): string {
     if (this.pending) { return '课表预览'; }
-    if (this.page === 'account') { return '云枢账号'; }
+    if (this.page === 'account') { return '晚风账号'; }
     if (this.page === 'transfer') { return '导入与分享'; }
     if (this.page === 'widget') { return '桌面课表卡片'; }
     if (this.page === 'about') { return '关于应用'; }
@@ -1592,6 +1679,51 @@ struct Index {
     .alignItems(HorizontalAlign.Center)
   }
 
+  /** 邮箱绑定入口：后台未开启邮件通道时整块隐藏，避免给出无法完成的入口。 */
+  @Builder
+  emailBindingEntry() {
+    this.action(this.emailBound ? `邮箱 ${this.emailAddress}` : '绑定邮箱',
+      this.emailBound ? (this.emailVerified ? '已验证 · 用于找回账号与安全通知' : '待验证') : '用于找回账号与安全通知，可随时解绑',
+      (): void => { this.openEmailBinding(); })
+    if (this.emailBindingDirty) {
+      Row({ space: 10 }) {
+        Text(this.emailBindingMessage).fontSize(12).fontColor(this.muted()).layoutWeight(1)
+          .fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true })
+        if (this.emailBound) {
+          Button('解绑').height(32).type(ButtonType.Normal).borderRadius(16).fontSize(13)
+            .attributeModifier(new GlassOutlinedButton(this.dark)).enabled(!this.busy)
+            .onClick((): void => { this.unbindEmail(); })
+        }
+      }.width('100%')
+    }
+    if (this.emailBindingOpen) {
+      TextInput({ text: this.emailDraft, placeholder: '请输入邮箱地址' })
+        .id('settings-email-address').height(48).type(InputType.Email)
+        .attributeModifier(new GlassInput(this.dark, false))
+        .onChange((value: string): void => { this.emailDraft = value; })
+      Row({ space: 10 }) {
+        TextInput({ text: this.emailCode, placeholder: '邮箱验证码' })
+          .id('settings-email-code').height(48).layoutWeight(1).type(InputType.Number)
+          .attributeModifier(new GlassInput(this.dark, false))
+          .onChange((value: string): void => { this.emailCode = value; })
+        Button(this.emailCooldown > 0 ? `${this.emailCooldown} 秒后重发` : '发送验证码')
+          .id('settings-email-send').height(48).type(ButtonType.Normal).borderRadius(16).fontSize(13)
+          .attributeModifier(new GlassOutlinedButton(this.dark))
+          .enabled(!this.busy && this.emailCooldown === 0 && !!this.emailDraft.trim())
+          .onClick((): void => { this.sendEmailCode(); })
+      }.width('100%')
+      Row({ space: 10 }) {
+        Button('确认绑定').height(44).type(ButtonType.Normal).borderRadius(16).fontSize(14)
+          .attributeModifier(new GlassButton(this.dark, true))
+          .enabled(!this.busy && !!this.emailDraft.trim() && !!this.emailCode.trim())
+          .onClick((): void => { this.bindEmail(); })
+        Button('取消').height(44).type(ButtonType.Normal).borderRadius(16).fontSize(14)
+          .attributeModifier(new GlassOutlinedButton(this.dark)).enabled(!this.busy)
+          .onClick((): void => { this.emailBindingOpen = false; this.emailCode = ''; })
+      }.width('100%')
+    }
+  }
+
   @Builder
   accountPage() {
     Scroll() {
@@ -1601,14 +1733,17 @@ struct Index {
             LoginBrandTile({ tileSize: 92 })
           }.width('100%').alignItems(HorizontalAlign.Center)
           Column({ space: 12 }) {
-            Row({ space: 12 }) {
-              Button('密码登录').layoutWeight(1).attributeModifier(new GlassButton(this.dark, !this.sms)).fontWeight(this.dark ? 360 : 400).onClick((): void => { this.sms = false; this.password = ''; })
-              Button('短信登录').layoutWeight(1).attributeModifier(new GlassButton(this.dark, this.sms)).fontWeight(this.dark ? 360 : 400).onClick((): void => { this.sms = true; this.password = ''; })
+            // 短信通道被后台关掉时没有可切换的目标，直接落到密码登录并隐藏切换入口。
+            if (this.smsConfigured()) {
+              Row({ space: 12 }) {
+                Button('密码登录').layoutWeight(1).attributeModifier(new GlassButton(this.dark, !this.sms)).fontWeight(this.dark ? 360 : 400).onClick((): void => { this.sms = false; this.password = ''; })
+                Button('短信登录').layoutWeight(1).attributeModifier(new GlassButton(this.dark, this.sms)).fontWeight(this.dark ? 360 : 400).onClick((): void => { this.sms = true; this.password = ''; })
+              }
             }
             TextInput({ text: this.account, placeholder: this.sms ? '中国大陆手机号' : '用户名' }).id('login-account').height(52).attributeModifier(new GlassInput(this.dark, this.focusedInput === 'login-account')).fontWeight(this.dark ? 360 : 400).fontFeature('"tnum" 1').onChange((v: string): void => { this.account = v; })
             .onEditChange((editing: boolean): void => this.fieldFocus('login-account', editing))
             .onFocus((): void => this.fieldFocus('login-account', true)).onBlur((): void => this.fieldFocus('login-account', false))
-          TextInput({ text: this.password, placeholder: this.sms ? '六位短信验证码' : '密码' }).id('login-password').height(52).attributeModifier(new GlassInput(this.dark, this.focusedInput === 'login-password')).fontWeight(this.dark ? 360 : 400).fontFeature('"tnum" 1').type(this.sms ? InputType.Number : InputType.Password).onChange((v: string): void => { this.password = v; })
+          TextInput({ text: this.password, placeholder: this.sms ? `${this.integrations().smsCodeLength}位短信验证码` : '密码' }).id('login-password').height(52).attributeModifier(new GlassInput(this.dark, this.focusedInput === 'login-password')).fontWeight(this.dark ? 360 : 400).fontFeature('"tnum" 1').type(this.sms ? InputType.Number : InputType.Password).onChange((v: string): void => { this.password = v; })
             .onEditChange((editing: boolean): void => this.fieldFocus('login-password', editing))
             .onFocus((): void => this.fieldFocus('login-password', true)).onBlur((): void => this.fieldFocus('login-password', false))
           Row({ space: 10 }) {
@@ -1619,7 +1754,7 @@ struct Index {
             this.legalConsentLabel(13)
           }.width('100%').alignItems(VerticalAlign.Center)
           if (this.sms) {
-            Button(this.cooldown > 0 ? `${this.cooldown} 秒后重新获取` : '获取验证码').id('login-sms-send').fontWeight(this.dark ? 360 : 400).enabled(!this.busy && this.cooldown === 0).onClick((): void => { this.run(async (): Promise<void> => { if (!this.loginAgreed) { throw new Error('请先阅读并同意用户协议和隐私政策'); } await this.cloud.sendSmsCode(this.account); this.cooldown = 60; this.message = '验证码已发送'; }); })
+            Button(this.cooldown > 0 ? `${this.cooldown} 秒后重新获取` : '获取验证码').id('login-sms-send').fontWeight(this.dark ? 360 : 400).enabled(!this.busy && this.cooldown === 0).onClick((): void => { this.run(async (): Promise<void> => { if (!this.loginAgreed) { throw new Error('请先阅读并同意用户协议和隐私政策'); } await this.cloud.sendSmsCode(this.account); this.cooldown = this.integrations().smsResendSeconds; this.message = '验证码已发送'; }); })
           }
           Button('登录').id('login-submit').width('100%').height(48).attributeModifier(new GlassButton(this.dark, true)).fontWeight(this.dark ? 360 : 400).enabled(!this.busy).onClick((): void => {
             this.run(async (): Promise<void> => {
@@ -1637,6 +1772,7 @@ struct Index {
               this.autoSync.schedule();
               this.password = '';
               this.loginAgreed = false;
+              this.sms = this.smsConfigured();
               this.message = '登录成功';
               if (this.pendingEduImport) {
                 this.pendingEduImport = false;
@@ -1682,8 +1818,11 @@ struct Index {
             }.width('100%').padding(16).borderRadius(18).attributeModifier(new GlassMaterial(this.dark))
           }
         } else {
-          Text(this.session.name || '云枢账号').fontSize(24).fontWeight(this.dark ? 560 : 600, { enableVariableFontWeight: true }).fontColor(this.ink())
+          Text(this.session.name || '晚风账号').fontSize(24).fontWeight(this.dark ? 560 : 600, { enableVariableFontWeight: true }).fontColor(this.ink())
           Text(`UID ${this.session.uid}`).fontSize(13).fontColor(this.muted()).fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true }).fontFeature('"tnum" 1')
+          if (this.mailConfigured()) {
+            this.emailBindingEntry()
+          }
           this.action('备份到云端', this.data.settings.cloudUpdatedAt ? '使用版本校验保护已有云端数据' : '将本地课程与作息保存到云端', (): void => {
             this.run(async (): Promise<void> => {
               const session = this.store.auth();
@@ -1739,7 +1878,7 @@ struct Index {
   transferPage() {
     Scroll() {
       Column({ space: 14 }) {
-        this.action('云枢账号与云备份', this.session.token ? this.session.name : '登录、备份与恢复', (): void => { this.page = 'account'; })
+        this.action('晚风账号与云备份', this.session.token ? this.session.name : '登录、备份与恢复', (): void => { this.openAccountPage(); })
         this.action('教务导入', '登录学校教务系统并解析课表', (): void => { this.openEduImport(); })
         this.action('导出课表备份', '与 Android 版兼容的 JSON 文件', (): void => { this.run(async (): Promise<void> => { if (await FileService.exportJson(this.context(), SnapshotCodec.encode(this.data))) { this.message = '备份文件已导出'; } }); })
         this.action('导出完整课表图片', `第 ${this.week} 周 · 包含全部节次与课程明细`, (): void => { this.run(async (): Promise<void> => { if (await ImageExporter.export(this.context(), this.data, this.week, this.appName)) { this.message = '课表图片已导出'; } }); })
@@ -1917,7 +2056,7 @@ struct Index {
                       Image($r('app.media.layout_person')).width(19).height(19).fillColor(this.accent()).accessibilityLevel('no')
                     }.width(34).height(34).borderRadius(10).backgroundColor(this.dark ? '#244C7DD8' : '#243C77BA')
                     Column() {
-                    Text(this.session.token ? this.session.name || '已登录云枢账号' : '登录云枢账号').fontSize(14).fontColor(this.ink())
+                    Text(this.session.token ? this.session.name || '已登录晚风账号' : '登录晚风账号').fontSize(14).fontColor(this.ink())
                       .fontWeight(this.dark ? 460 : 500, { enableVariableFontWeight: true })
                     Text(this.session.token ? '已登录 · 管理云同步与备份' : '登录后可同步与备份课表').fontSize(11).fontColor(this.muted())
                       .fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true })
@@ -1954,7 +2093,7 @@ struct Index {
               }
               if (this.settingsSection === 'data') {
                 this.action('导出', '图片、JSON 备份与系统日历', (): void => { this.page = 'transfer'; })
-                this.action('云同步与备份', '自动同步 · 备份与恢复', (): void => { this.page = 'account'; })
+                this.action('云同步与备份', '自动同步 · 备份与恢复', (): void => { this.openAccountPage(); })
               }
               if (this.settingsSection === 'background' || this.settingsSection === 'display') {
               Column({ space: 12 }) {

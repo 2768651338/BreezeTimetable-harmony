@@ -64,7 +64,7 @@ export struct CourseEditor {
     this.classmatesMessage = '';
     const session = AppStore.shared().auth();
     if (!session.token || session.uid <= 0) {
-      this.classmatesMessage = '请先在设置中登录云枢账号，再查询共同上课人数';
+      this.classmatesMessage = '请先在设置中登录晚风账号，再查询共同上课人数';
       return;
     }
     const generation = this.classmatesGeneration;

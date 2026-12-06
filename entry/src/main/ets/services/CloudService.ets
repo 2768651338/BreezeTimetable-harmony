@@ -8,6 +8,30 @@ import { ShareCode } from './ShareCode';
 import { EduCourseCodec } from './EduCourseCodec';
 import { AppEnvironment } from './AppEnvironment';
 
+/** 第三方集成能力位：后台关掉某个通道时客户端要同步隐藏入口，只暴露开关与限额。 */
+export class AppIntegrations {
+  /** 服务端下发过 integrations 段；为 false 时客户端按编译期常量回退。 */
+  managed: boolean = false;
+  sms: boolean = false;
+  smsResendSeconds: number = 60;
+  smsCodeLength: number = 6;
+  uniVerify: boolean = false;
+  campus: boolean = false;
+  mail: boolean = false;
+  mailResendSeconds: number = 60;
+  mailCodeLength: number = 6;
+
+  /** 未接入后台能力位时的编译期默认值；接入后以服务端下发为准。 */
+  static compileTimeFallback(): AppIntegrations {
+    const result = new AppIntegrations();
+    result.sms = AppEnvironment.SMS_CONFIGURED;
+    result.uniVerify = AppEnvironment.UNI_VERIFY_CONFIGURED;
+    result.campus = AppEnvironment.CAMPUS_AUTH_SUPPORTED;
+    result.mail = AppEnvironment.MAIL_CONFIGURED;
+    return result;
+  }
+}
+
 export class AppLink {
   name: string = '';
   url: string = '';
@@ -22,6 +46,7 @@ export class AppConfig {
   links: AppLink[] = [];
   partners: AppLink[] = [];
   notices: string[] = [];
+  integrations: AppIntegrations = new AppIntegrations();
 
   static canonicalBrand(value: string): string {
     return value.split('云枢课表').join('晚风课表');
@@ -52,6 +77,7 @@ export class AppConfig {
     result.mail = AppConfig.mailAddress(SnapshotJson.text(source, 'mail'));
     result.links = AppConfig.linkArray(source['links'], 20);
     result.partners = AppConfig.linkArray(source['partners'], 30);
+    result.integrations = AppConfig.integrationsFrom(source['integrations']);
     result.notices = SnapshotJson.array(source['notices'], '应用声明').slice(0, 4).map((item: Object): string => {
       if (typeof item !== 'string' || (item as string).length > 2000) { throw new Error('应用声明无效'); }
       return (item as string).trim();
@@ -68,6 +94,37 @@ export class AppConfig {
       return result;
     });
   }
+
+  /**
+   * 解析服务端 integrations 能力位。缺省时 managed 保持 false，
+   * 客户端据此回退到编译期常量，老服务端不会把入口全部关掉。
+   */
+  static integrationsFrom(value: Object | undefined): AppIntegrations {
+    const result = new AppIntegrations();
+    if (!value || typeof value !== 'object' || Array.isArray(value)) { return result; }
+    const source = value as Record<string, Object>;
+    result.managed = true;
+    const limit = (raw: Object, fallback: number, min: number, max: number): number => {
+      const parsed = typeof raw === 'string' ? Number(raw) : (typeof raw === 'number' ? raw as number : NaN);
+      return Number.isFinite(parsed) && parsed >= min && parsed <= max ? Math.floor(parsed) : fallback;
+    };
+    const block = (key: string): Record<string, Object> => {
+      const item = source[key];
+      return item && typeof item === 'object' && !Array.isArray(item) ? item as Record<string, Object> : {} as Record<string, Object>;
+    };
+    const on = (item: Record<string, Object>, key: string = 'enabled'): boolean => ['1', 'true'].includes(String(item[key]));
+    const sms = block('sms');
+    result.sms = on(sms);
+    result.smsResendSeconds = limit(sms['resendSeconds'], 60, 10, 600);
+    result.smsCodeLength = limit(sms['codeLength'], 6, 4, 8);
+    result.uniVerify = on(block('uniVerify'));
+    result.campus = on(block('campus'));
+    const mail = block('mail');
+    result.mail = on(mail);
+    result.mailResendSeconds = limit(mail['resendSeconds'], 60, 10, 600);
+    result.mailCodeLength = limit(mail['codeLength'], 6, 4, 8);
+    return result;
+  }
 }
 
 export class CloudError extends Error {
@@ -78,6 +135,14 @@ export class CloudError extends Error {
     this.code = code;
     this.cloudUpdatedAt = cloudUpdatedAt;
   }
+}
+
+/** 邮箱绑定状态；enabled 反映后台是否开启了邮件发信通道。 */
+export class EmailBinding {
+  enabled: boolean = false;
+  bound: boolean = false;
+  verified: boolean = false;
+  email: string = '';
 }
 
 export class EduAiInfo {
@@ -117,7 +182,7 @@ export class CloudService {
   async loginWithSms(phone: string, code: string): Promise<AuthSession> {
     if (!/^[0-9]{6}$/.test(code)) { throw new Error('请输入六位短信验证码'); }
     const fields: Record<string, string> = { 'phone': this.phone(phone), 'code': code, 'app': 'timetable' };
-    return this.loginSession(await this.request('typechoUsers/phoneLogin', fields), '云枢账号');
+    return this.loginSession(await this.request('typechoUsers/phoneLogin', fields), '晚风账号');
   }
 
   async backup(data: AppData, session: AuthSession, expectedVersion?: number): Promise<number> {
@@ -175,6 +240,58 @@ export class CloudService {
       throw new CloudError('共同上课人数响应未包含有效的隐私保护结果，请稍后重试');
     }
     return countText;
+  }
+
+  /** 邮箱绑定状态：服务端 mail 通道未开启时 enabled 为 false。 */
+  async fetchEmailBinding(session: AuthSession): Promise<EmailBinding> {
+    const token = this.sessionToken(session);
+    const body = await this.request('account/email', undefined, token);
+    this.checkCapturedSession(session);
+    const data = SnapshotJson.object(body['data'], '邮箱绑定状态');
+    const result = new EmailBinding();
+    result.enabled = SnapshotJson.has(data, 'mailEnabled') ? this.apiBoolean(data['mailEnabled'], '邮箱通道状态') : false;
+    result.bound = SnapshotJson.has(data, 'bound') ? this.apiBoolean(data['bound'], '邮箱绑定状态') : false;
+    result.verified = SnapshotJson.has(data, 'verified') ? this.apiBoolean(data['verified'], '邮箱验证状态') : false;
+    result.email = SnapshotJson.text(data, 'email').trim();
+    return result;
+  }
+
+  /** 发送邮箱验证码；返回服务端要求的下次可重发秒数。 */
+  async sendEmailCode(session: AuthSession, email: string): Promise<number> {
+    const token = this.sessionToken(session);
+    const address = this.emailAddress(email);
+    const fields: Record<string, string> = { 'email': address };
+    const body = await this.request('account/email/code', fields, token);
+    this.checkCapturedSession(session);
+    const data = SnapshotJson.object(body['data'], '邮箱验证码响应');
+    const seconds = SnapshotJson.has(data, 'resendSeconds') ?
+      this.apiInteger(data['resendSeconds'], '重发间隔', 10) : 60;
+    return Math.min(seconds, 600);
+  }
+
+  async bindEmail(session: AuthSession, email: string, code: string): Promise<void> {
+    const token = this.sessionToken(session);
+    const address = this.emailAddress(email);
+    const trimmed = code.trim();
+    if (!/^[0-9]{4,8}$/.test(trimmed)) { throw new Error('请输入邮箱验证码'); }
+    const fields: Record<string, string> = { 'email': address, 'code': trimmed };
+    await this.request('account/email/bind', fields, token);
+    this.checkCapturedSession(session);
+  }
+
+  async unbindEmail(session: AuthSession): Promise<void> {
+    const token = this.sessionToken(session);
+    await this.request('account/email/unbind', undefined, token);
+    this.checkCapturedSession(session);
+  }
+
+  /** 邮箱地址在客户端先归一，服务端仍会二次校验。 */
+  private emailAddress(value: string): string {
+    const address = value.trim().toLowerCase();
+    if (address.length < 6 || address.length > 320 || !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(address)) {
+      throw new Error('请输入有效邮箱地址');
+    }
+    return address;
   }
 
   async fetchPartnerRelation(session: AuthSession): Promise<PartnerRelation | undefined> {
@@ -381,8 +498,10 @@ export class CloudService {
       const notice = SnapshotJson.text(data, key).trim();
       if (notice && notice.length <= 2000) { result.notices.push(notice); }
     }
+    result.integrations = AppConfig.integrationsFrom(data['integrations']);
     return result;
   }
+
 
   private phone(value: string): string {
     const digits = value.replace(/\s/g, '').replace(/^\+86/, '');
