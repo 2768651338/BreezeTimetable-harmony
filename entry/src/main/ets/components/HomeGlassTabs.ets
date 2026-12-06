@@ -195,14 +195,8 @@ export struct HomeGlassTabs {
   private tabLabel(mode: string, label: string) {
     Row() {
       Button() {
-        // 图标与文字同色：选中态由下面的底色负责区分，图标单独换个颜色会
-        // 让「上课/考试」看起来是两个不同性质的按钮。
-        Row({ space: 6 }) {
-          Image(mode === 'exam' ? $r('app.media.layout_tab_exam') : $r('app.media.layout_tab_course'))
-            .width(16).height(16).fillColor(GlassTheme.ink(this.dark)).accessibilityLevel('no')
-          Text(label).fontSize(13).fontColor(GlassTheme.ink(this.dark))
-            .fontWeight(this.dark ? 560 : 600, { enableVariableFontWeight: true })
-        }
+        Text(label).fontSize(13).fontColor(GlassTheme.ink(this.dark))
+          .fontWeight(this.dark ? 560 : 600, { enableVariableFontWeight: true })
       }.id(`home-view-${mode}`).type(ButtonType.Normal).width('100%').height(44)
         .padding(0).borderRadius(22)
         .attributeModifier(new HomeTabLabel(this.dark, this.mode === mode))
