@@ -42,6 +42,9 @@ import { TimetableHeader } from '../components/TimetableHeader';
 import { TimetableBreakpoint, TimetableMetrics, breakpointOf, overlapLanes, CourseLane } from '../utils/TimetableLayout';
 import { MotionPrefs } from '../utils/MotionPrefs';
 
+/** 登录方式：账号密码 / 短信验证码 / 邮箱验证码。与安卓端 LoginMode 一一对应。 */
+enum LoginMode { ACCOUNT = 0, SMS = 1, EMAIL = 2 }
+
 @Entry
 @Component
 struct Index {
@@ -88,7 +91,8 @@ struct Index {
   @State password: string = '';
   @State focusedInput: string = '';
   // 默认使用短信验证码登录：未注册的手机号验证通过后由服务端自动注册。
-  @State sms: boolean = true;
+  // 短信通道被后台关掉时在 aboutToAppear/切换逻辑里回退到邮箱或密码。
+  @State loginMode: LoginMode = LoginMode.SMS;
   @State loginAgreed: boolean = false;
   // 登录页「更多登录方式」的展开态：与安卓端底部抽屉同构，这里用页内展开。
   @State loginMoreOpen: boolean = false;
@@ -116,6 +120,12 @@ struct Index {
   @State emailDraft: string = '';
   @State emailCode: string = '';
   @State emailCooldown: number = 0;
+  // 登录页邮箱验证码：与登录后的「绑定邮箱」是两条链路，输入态必须分开，
+  // 否则在登录页填的地址会串进账号设置里的绑定草稿。
+  @State loginEmail: string = '';
+  @State loginEmailCode: string = '';
+  @State loginEmailCooldown: number = 0;
+  @State loginEmailNotice: string = '';
   @State pending: AppData | undefined = undefined;
   @State partnerPreview: boolean = false;
   @State partnerRelation: PartnerRelation | undefined = undefined;
@@ -173,6 +183,41 @@ struct Index {
   private smsConfigured(): boolean { return this.integrations().sms; }
 
   private mailConfigured(): boolean { return this.integrations().mail; }
+
+  /**
+   * 登录页可用的方式。短信通道被后台关掉时「短信登录」不该继续出现；
+   * 邮箱通道关闭时同理。密码登录永远可用，服务端账号密码不依赖第三方通道。
+   */
+  private loginModes(): LoginMode[] {
+    const modes: LoginMode[] = [LoginMode.ACCOUNT];
+    if (this.smsConfigured()) { modes.push(LoginMode.SMS); }
+    if (this.mailConfigured()) { modes.push(LoginMode.EMAIL); }
+    return modes;
+  }
+
+  /** 把当前模式收敛到仍然可用的方式上，避免留在已被关闭的通道里。 */
+  private normalizeLoginMode(): void {
+    const modes = this.loginModes();
+    if (!modes.includes(this.loginMode)) {
+      this.loginMode = modes.includes(LoginMode.SMS) ? LoginMode.SMS : LoginMode.ACCOUNT;
+      this.password = '';
+      this.loginEmailCode = '';
+    }
+  }
+
+  private loginModeLabel(mode: LoginMode): string {
+    if (mode === LoginMode.SMS) { return '短信登录'; }
+    if (mode === LoginMode.EMAIL) { return '邮箱登录'; }
+    return '密码登录';
+  }
+
+  /** 切到指定登录方式；验证码与密码不跨通道复用，切一次清一次。 */
+  private switchLoginMode(mode: LoginMode): void {
+    this.loginMode = mode;
+    this.password = '';
+    this.loginEmailCode = '';
+    this.loginEmailNotice = '';
+  }
 
   /** 拉取邮箱绑定状态；未登录或后台关闭邮件通道时静默跳过。 */
   private async refreshEmailBinding(): Promise<void> {
@@ -250,7 +295,7 @@ struct Index {
     this.reduceMotion = MotionPrefs.reduceMotion();
     this.stopMotionWatch = MotionPrefs.observe((reduce: boolean): void => { this.reduceMotion = reduce; });
     this.load();
-    this.timer = setInterval((): void => { if (this.cooldown > 0) { this.cooldown -= 1; } if (this.emailCooldown > 0) { this.emailCooldown -= 1; } }, 1000);
+    this.timer = setInterval((): void => { if (this.cooldown > 0) { this.cooldown -= 1; } if (this.emailCooldown > 0) { this.emailCooldown -= 1; } if (this.loginEmailCooldown > 0) { this.loginEmailCooldown -= 1; } }, 1000);
   }
 
   aboutToDisappear(): void {
@@ -421,7 +466,7 @@ struct Index {
       if (AppUpdateService.claimAutomaticCheck()) { this.checkUpdate(true).catch((): void => {}); }
       this.loadBackgroundHistory();
       this.autoSync.schedule();
-      AppConfigService.load(this.context()).then((config): void => { this.appConfig = config; this.appName = config.name; this.description = config.description; }).catch((): void => {});
+      AppConfigService.load(this.context()).then((config): void => { this.appConfig = config; this.appName = config.name; this.description = config.description; this.normalizeLoginMode(); }).catch((): void => {});
       TimetableFormAbility.refreshAll(this.context(), this.data).catch((err: Error): void => { this.systemMessage = err.message; });
       if (this.data.settings.reminderEnabled || this.data.settings.nextDaySummaryEnabled) {
         ReminderService.reschedule(this.context(), this.data, false).then(async (): Promise<void> => { this.reminderCoverage = (await ReminderService.getCoverage(this.context())).message; }).catch((err: Error): void => { this.systemMessage = err.message; });
@@ -1733,33 +1778,74 @@ struct Index {
             LoginBrandTile({ tileSize: 92 })
           }.width('100%').alignItems(HorizontalAlign.Center)
           Column({ space: 12 }) {
-            // 短信通道被后台关掉时没有可切换的目标，直接落到密码登录并隐藏切换入口。
-            if (this.smsConfigured()) {
+            // 入口按「当前可用通道」渲染：短信/邮箱被后台关掉时不出现对应按钮，
+            // 只剩密码登录时整排也不出现。
+            if (this.loginModes().length > 1) {
               Row({ space: 12 }) {
-                Button('密码登录').layoutWeight(1).attributeModifier(new GlassButton(this.dark, !this.sms)).fontWeight(this.dark ? 360 : 400).onClick((): void => { this.sms = false; this.password = ''; })
-                Button('短信登录').layoutWeight(1).attributeModifier(new GlassButton(this.dark, this.sms)).fontWeight(this.dark ? 360 : 400).onClick((): void => { this.sms = true; this.password = ''; })
+                ForEach(this.loginModes(), (mode: LoginMode): void => {
+                  Button(this.loginModeLabel(mode)).layoutWeight(1).id(`login-mode-${mode}`)
+                    .attributeModifier(new GlassButton(this.dark, this.loginMode === mode))
+                    .fontWeight(this.dark ? 360 : 400)
+                    .onClick((): void => this.switchLoginMode(mode))
+                }, (mode: LoginMode): string => `login-mode-${mode}`)
               }
             }
-            TextInput({ text: this.account, placeholder: this.sms ? '中国大陆手机号' : '用户名' }).id('login-account').height(52).attributeModifier(new GlassInput(this.dark, this.focusedInput === 'login-account')).fontWeight(this.dark ? 360 : 400).fontFeature('"tnum" 1').onChange((v: string): void => { this.account = v; })
-            .onEditChange((editing: boolean): void => this.fieldFocus('login-account', editing))
-            .onFocus((): void => this.fieldFocus('login-account', true)).onBlur((): void => this.fieldFocus('login-account', false))
-          TextInput({ text: this.password, placeholder: this.sms ? `${this.integrations().smsCodeLength}位短信验证码` : '密码' }).id('login-password').height(52).attributeModifier(new GlassInput(this.dark, this.focusedInput === 'login-password')).fontWeight(this.dark ? 360 : 400).fontFeature('"tnum" 1').type(this.sms ? InputType.Number : InputType.Password).onChange((v: string): void => { this.password = v; })
-            .onEditChange((editing: boolean): void => this.fieldFocus('login-password', editing))
-            .onFocus((): void => this.fieldFocus('login-password', true)).onBlur((): void => this.fieldFocus('login-password', false))
-          Row({ space: 10 }) {
-            Checkbox({ name: 'login-agreement' }).id('login-agreement').select(this.loginAgreed)
-              .enabled(!this.busy).selectedColor(this.accent())
-              .accessibilityText('我已阅读并同意用户协议与隐私政策')
-              .onChange((selected: boolean): void => { this.loginAgreed = selected; })
-            this.legalConsentLabel(13)
-          }.width('100%').alignItems(VerticalAlign.Center)
-          if (this.sms) {
-            Button(this.cooldown > 0 ? `${this.cooldown} 秒后重新获取` : '获取验证码').id('login-sms-send').fontWeight(this.dark ? 360 : 400).enabled(!this.busy && this.cooldown === 0).onClick((): void => { this.run(async (): Promise<void> => { if (!this.loginAgreed) { throw new Error('请先阅读并同意用户协议和隐私政策'); } await this.cloud.sendSmsCode(this.account); this.cooldown = this.integrations().smsResendSeconds; this.message = '验证码已发送'; }); })
-          }
-          Button('登录').id('login-submit').width('100%').height(48).attributeModifier(new GlassButton(this.dark, true)).fontWeight(this.dark ? 360 : 400).enabled(!this.busy).onClick((): void => {
-            this.run(async (): Promise<void> => {
-              if (!this.loginAgreed) { throw new Error('请先阅读并同意用户协议和隐私政策'); }
-              const auth = this.sms ? await this.cloud.loginWithSms(this.account, this.password) : await this.cloud.login(this.account, this.password);
+            if (this.loginMode === LoginMode.EMAIL) {
+              TextInput({ text: this.loginEmail, placeholder: '邮箱地址' }).id('login-email').height(52)
+                .attributeModifier(new GlassInput(this.dark, this.focusedInput === 'login-email'))
+                .fontWeight(this.dark ? 360 : 400).type(InputType.Email)
+                .onChange((v: string): void => { this.loginEmail = v; })
+                .onEditChange((editing: boolean): void => this.fieldFocus('login-email', editing))
+                .onFocus((): void => this.fieldFocus('login-email', true)).onBlur((): void => this.fieldFocus('login-email', false))
+              TextInput({ text: this.loginEmailCode, placeholder: `${this.integrations().mailCodeLength}位邮箱验证码` }).id('login-email-code').height(52)
+                .attributeModifier(new GlassInput(this.dark, this.focusedInput === 'login-email-code'))
+                .fontWeight(this.dark ? 360 : 400).fontFeature('"tnum" 1').type(InputType.Number)
+                .onChange((v: string): void => { this.loginEmailCode = v; })
+                .onEditChange((editing: boolean): void => this.fieldFocus('login-email-code', editing))
+                .onFocus((): void => this.fieldFocus('login-email-code', true)).onBlur((): void => this.fieldFocus('login-email-code', false))
+            } else {
+              TextInput({ text: this.account, placeholder: this.loginMode === LoginMode.SMS ? '中国大陆手机号' : '用户名' }).id('login-account').height(52).attributeModifier(new GlassInput(this.dark, this.focusedInput === 'login-account')).fontWeight(this.dark ? 360 : 400).fontFeature('"tnum" 1').onChange((v: string): void => { this.account = v; })
+                .onEditChange((editing: boolean): void => this.fieldFocus('login-account', editing))
+                .onFocus((): void => this.fieldFocus('login-account', true)).onBlur((): void => this.fieldFocus('login-account', false))
+              TextInput({ text: this.password, placeholder: this.loginMode === LoginMode.SMS ? `${this.integrations().smsCodeLength}位短信验证码` : '密码' }).id('login-password').height(52).attributeModifier(new GlassInput(this.dark, this.focusedInput === 'login-password')).fontWeight(this.dark ? 360 : 400).fontFeature('"tnum" 1').type(this.loginMode === LoginMode.SMS ? InputType.Number : InputType.Password).onChange((v: string): void => { this.password = v; })
+                .onEditChange((editing: boolean): void => this.fieldFocus('login-password', editing))
+                .onFocus((): void => this.fieldFocus('login-password', true)).onBlur((): void => this.fieldFocus('login-password', false))
+            }
+            Row({ space: 10 }) {
+              Checkbox({ name: 'login-agreement' }).id('login-agreement').select(this.loginAgreed)
+                .enabled(!this.busy).selectedColor(this.accent())
+                .accessibilityText('我已阅读并同意用户协议与隐私政策')
+                .onChange((selected: boolean): void => { this.loginAgreed = selected; })
+              this.legalConsentLabel(13)
+            }.width('100%').alignItems(VerticalAlign.Center)
+            if (this.loginMode === LoginMode.SMS) {
+              Button(this.cooldown > 0 ? `${this.cooldown} 秒后重新获取` : '获取验证码').id('login-sms-send').fontWeight(this.dark ? 360 : 400).enabled(!this.busy && this.cooldown === 0).onClick((): void => { this.run(async (): Promise<void> => { if (!this.loginAgreed) { throw new Error('请先阅读并同意用户协议和隐私政策'); } await this.cloud.sendSmsCode(this.account); this.cooldown = this.integrations().smsResendSeconds; this.message = '验证码已发送'; }); })
+            }
+            if (this.loginMode === LoginMode.EMAIL) {
+              Button(this.loginEmailCooldown > 0 ? `${this.loginEmailCooldown} 秒后重新获取` : '获取邮箱验证码').id('login-email-send')
+                .fontWeight(this.dark ? 360 : 400)
+                .enabled(!this.busy && this.loginEmailCooldown === 0 && !!this.loginEmail.trim())
+                .onClick((): void => {
+                  this.run(async (): Promise<void> => {
+                    if (!this.loginAgreed) { throw new Error('请先阅读并同意用户协议和隐私政策'); }
+                    const seconds = await this.cloud.sendLoginEmailCode(this.loginEmail);
+                    this.loginEmailCooldown = seconds;
+                    this.loginEmailNotice = '验证码已发送；未注册的邮箱验证后会自动创建账号。';
+                    this.message = '验证码已发送';
+                  });
+                })
+              if (this.loginEmailNotice) {
+                Text(this.loginEmailNotice).id('login-email-notice').fontSize(12).fontColor(this.muted())
+                  .fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true }).width('100%')
+              }
+            }
+            Button('登录').id('login-submit').width('100%').height(48).attributeModifier(new GlassButton(this.dark, true)).fontWeight(this.dark ? 360 : 400).enabled(!this.busy).onClick((): void => {
+              this.run(async (): Promise<void> => {
+                if (!this.loginAgreed) { throw new Error('请先阅读并同意用户协议和隐私政策'); }
+                const auth = this.loginMode === LoginMode.EMAIL ?
+                  await this.cloud.loginWithEmailCode(this.loginEmail, this.loginEmailCode) :
+                  (this.loginMode === LoginMode.SMS ? await this.cloud.loginWithSms(this.account, this.password)
+                    : await this.cloud.login(this.account, this.password));
               const next = cloneData(this.data);
               next.settings.cloudUpdatedAt = 0;
               next.settings.autoSyncEnabled = false;
@@ -1771,8 +1857,10 @@ struct Index {
               this.clearCloudConflict();
               this.autoSync.schedule();
               this.password = '';
+              this.loginEmailCode = '';
+              this.loginEmailNotice = '';
               this.loginAgreed = false;
-              this.sms = this.smsConfigured();
+              this.normalizeLoginMode();
               this.message = '登录成功';
               if (this.pendingEduImport) {
                 this.pendingEduImport = false;
@@ -1791,16 +1879,15 @@ struct Index {
             .fontWeight(this.dark ? 460 : 500)
             .enabled(!this.busy)
             .accessibilityText('本机号码一键登录')
-            .onClick((): void => { this.message = '本机号码一键登录仅在安卓端提供，请使用下方账号或短信登录'; })
+            .onClick((): void => { this.message = '本机号码一键登录仅在安卓端提供，请使用账号、短信或邮箱登录'; })
           Text('其他登录方式').fontSize(12).fontColor(this.muted())
             .fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true }).margin({ top: 10 })
           Row({ space: 20 }) {
             this.loginEntry($r('app.media.login_entry_sms'), '短信', (): void => {
-              this.sms = true;
-              this.password = '';
+              this.switchLoginMode(LoginMode.SMS);
             }, !this.busy)
             this.loginEntry($r('app.media.yunshu_campus_logo'), '云枢校园', (): void => {
-              this.message = '云枢校园 App 授权登录仅在安卓端提供，请使用账号或短信登录';
+              this.message = '云枢校园 App 授权登录仅在安卓端提供，请使用账号、短信或邮箱登录';
             }, !this.busy)
             this.loginEntry($r('app.media.login_entry_more'), '更多', (): void => {
               this.loginMoreOpen = !this.loginMoreOpen;
@@ -1809,11 +1896,18 @@ struct Index {
           if (this.loginMoreOpen) {
             Column({ space: 10 }) {
               Button('账号密码登录').width('100%').height(44).type(ButtonType.Normal).borderRadius(14)
-                .attributeModifier(new GlassButton(this.dark, !this.sms)).fontWeight(this.dark ? 360 : 400)
-                .onClick((): void => { this.sms = false; this.password = ''; this.loginMoreOpen = false; })
-              Button('短信验证码登录').width('100%').height(44).type(ButtonType.Normal).borderRadius(14)
-                .attributeModifier(new GlassButton(this.dark, this.sms)).fontWeight(this.dark ? 360 : 400)
-                .onClick((): void => { this.sms = true; this.password = ''; this.loginMoreOpen = false; })
+                .attributeModifier(new GlassButton(this.dark, this.loginMode === LoginMode.ACCOUNT)).fontWeight(this.dark ? 360 : 400)
+                .onClick((): void => { this.switchLoginMode(LoginMode.ACCOUNT); this.loginMoreOpen = false; })
+              if (this.smsConfigured()) {
+                Button('短信验证码登录').width('100%').height(44).type(ButtonType.Normal).borderRadius(14)
+                  .attributeModifier(new GlassButton(this.dark, this.loginMode === LoginMode.SMS)).fontWeight(this.dark ? 360 : 400)
+                  .onClick((): void => { this.switchLoginMode(LoginMode.SMS); this.loginMoreOpen = false; })
+              }
+              if (this.mailConfigured()) {
+                Button('邮箱验证码登录').width('100%').height(44).type(ButtonType.Normal).borderRadius(14)
+                  .attributeModifier(new GlassButton(this.dark, this.loginMode === LoginMode.EMAIL)).fontWeight(this.dark ? 360 : 400)
+                  .onClick((): void => { this.switchLoginMode(LoginMode.EMAIL); this.loginMoreOpen = false; })
+              }
               this.legalConsentHint(11)
             }.width('100%').padding(16).borderRadius(18).attributeModifier(new GlassMaterial(this.dark))
           }
@@ -2030,7 +2124,7 @@ struct Index {
             }); },
             onRefresh: (): void => { this.run(async (): Promise<void> => {
               const config = await AppConfigService.refresh(this.context()); this.appConfig = config;
-              this.appName = config.name; this.description = config.description; this.message = '应用信息已刷新';
+              this.appName = config.name; this.description = config.description; this.normalizeLoginMode(); this.message = '应用信息已刷新';
             }); }
           }).enabled(!this.busy).layoutWeight(1)
         }

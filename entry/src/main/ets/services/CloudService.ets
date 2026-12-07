@@ -185,6 +185,28 @@ export class CloudService {
     return this.loginSession(await this.request('typechoUsers/phoneLogin', fields), '晚风账号');
   }
 
+  /**
+   * 邮箱验证码登录 / 注册（兜底入口）。
+   *
+   * 与 sendEmailCode/bindEmail（登录后绑定邮箱）是两条链路：这两个方法不带会话，
+   * 邮箱没注册过时服务端会在同一个事务里建号并直接下发 token。
+   */
+  async sendLoginEmailCode(email: string): Promise<number> {
+    const fields: Record<string, string> = { 'email': this.emailAddress(email) };
+    const body = await this.request('typechoUsers/email/code', fields);
+    const data = SnapshotJson.object(body['data'], '邮箱验证码响应');
+    const seconds = SnapshotJson.has(data, 'resendSeconds') ?
+      this.apiInteger(data['resendSeconds'], '重发间隔', 10) : 60;
+    return Math.min(seconds, 600);
+  }
+
+  async loginWithEmailCode(email: string, code: string): Promise<AuthSession> {
+    const trimmed = code.trim();
+    if (!/^[0-9]{4,8}$/.test(trimmed)) { throw new Error('请输入邮箱验证码'); }
+    const fields: Record<string, string> = { 'email': this.emailAddress(email), 'code': trimmed };
+    return this.loginSession(await this.request('typechoUsers/emailLogin', fields), '晚风账号');
+  }
+
   async backup(data: AppData, session: AuthSession, expectedVersion?: number): Promise<number> {
     const token = this.sessionToken(session);
     const params = SnapshotCodec.encode(data);
