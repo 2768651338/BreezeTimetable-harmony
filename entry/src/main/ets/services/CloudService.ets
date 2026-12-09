@@ -403,19 +403,43 @@ export class CloudService {
    * AI 解析：本地学期周数与节数随请求下发，服务端据此整批校验，
    * 避免「解析成功但保存失败」。返回课程与需要用户注意的提示。
    */
-  async parseEduAi(text: string, maxWeek: number, sectionCount: number, session: AuthSession): Promise<EduAiParsed> {
+  async parseEduAi(text: string, maxWeek: number, sectionCount: number, session: AuthSession,
+    isCurrent: () => boolean): Promise<EduAiParsed> {
     const token = this.sessionToken(session);
     AiCourseCodec.validateInput(text);
     const base = AppStore.shared().snapshot();
     const fields: Record<string, string> = {
       'token': token, 'content': text,
-      'maxWeek': String(maxWeek), 'sectionCount': String(sectionCount)
+      'maxWeek': String(maxWeek), 'sectionCount': String(sectionCount), 'async': '1'
     };
     const body = await this.request('timetable/parseEduAi', fields, token);
     this.checkCapturedSession(session);
-    const payload = SnapshotJson.object(body['data'], 'AI 解析结果');
+    let payload = SnapshotJson.object(body['data'], 'AI 解析结果');
+    if (SnapshotJson.text(payload, 'status') === 'processing') {
+      const jobId = SnapshotJson.text(payload, 'jobId');
+      if (!/^[0-9a-f-]{36}$/.test(jobId)) { throw new CloudError('AI 解析任务编号无效，请稍后重试'); }
+      payload = await this.awaitEduAiResult(jobId, session, isCurrent);
+    }
     return new EduAiParsed(AiCourseCodec.courses(SnapshotJson.array(payload['courses'], 'AI 课程'), base),
       AiCourseCodec.notices(payload));
+  }
+
+  private async awaitEduAiResult(jobId: string, session: AuthSession,
+    isCurrent: () => boolean): Promise<Record<string, Object>> {
+    const deadline = Date.now() + 135000;
+    const path = `timetable/eduAiResult?jobId=${encodeURIComponent(jobId)}`;
+    while (Date.now() < deadline) {
+      await new Promise<void>((resolve: () => void): void => { setTimeout(resolve, 2000); });
+      if (!isCurrent()) { throw new CloudError('页面已切换，请在当前学期课表页重新解析'); }
+      this.checkCapturedSession(session);
+      const body = await this.request(path, undefined, session.token);
+      this.checkCapturedSession(session);
+      const data = SnapshotJson.object(body['data'], 'AI 解析结果');
+      const status = SnapshotJson.text(data, 'status');
+      if (status === 'completed') { return data; }
+      if (status !== 'processing') { throw new CloudError('AI 解析任务状态异常，请稍后重试'); }
+    }
+    throw new CloudError('等待 AI 解析结果超时，未导入课程，请稍后重试');
   }
 
   async partnerTimetable(session: AuthSession): Promise<AppData> {
