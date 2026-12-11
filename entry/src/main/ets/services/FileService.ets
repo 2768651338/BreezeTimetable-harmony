@@ -3,16 +3,18 @@ import { picker, fileIo } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 
 export class FileService {
-  static async exportJson(context: common.UIAbilityContext, text: string): Promise<boolean> {
+  static async exportJson(context: common.UIAbilityContext, text: string | (() => Promise<string>),
+    name: string = '晚风课表', label: string = '课表备份'): Promise<boolean> {
     const view = new picker.DocumentViewPicker(context);
     const options = new picker.DocumentSaveOptions();
-    options.newFileNames = [`晚风课表-${Date.now()}.json`];
-    options.fileSuffixChoices = ['课表备份|.json'];
+    options.newFileNames = [`${name}-${Date.now()}.json`];
+    options.fileSuffixChoices = [`${label}|.json`];
     const uris = await view.save(options);
     if (!uris.length) { return false; }
+    const content = typeof text === 'string' ? text : await text();
     const file = await fileIo.open(uris[0], fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
     try {
-      const bytes = new util.TextEncoder().encodeInto(text);
+      const bytes = new util.TextEncoder().encodeInto(content);
       let offset = 0;
       while (offset < bytes.length) {
         const written = await fileIo.write(file.fd, bytes.buffer.slice(offset));

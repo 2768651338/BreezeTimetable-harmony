@@ -4,7 +4,7 @@ import { url, util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { AppData, Course, cloneData } from '../model/Models';
 import { AppStore } from '../services/AppStore';
-import { CloudService } from '../services/CloudService';
+import { CloudService, EduAiPendingError } from '../services/CloudService';
 import { EDU_SCHOOLS, EduSchool } from '../services/EduSchools';
 import { EduCourseCodec } from '../services/EduCourseCodec';
 import { AiCourseCodec } from '../services/AiCourseCodec';
@@ -192,7 +192,7 @@ function collectAiScript(linkCollector: string): string {
   for(var n=0;n<nodes.length;n++){
     var attrs=Array.from(nodes[n].attributes);
     for(var a=0;a<attrs.length;a++){
-      if(['rowspan','colspan','class','id','title'].indexOf(attrs[a].name)<0)nodes[n].removeAttribute(attrs[a].name);
+      if(['rowspan','colspan','class'].indexOf(attrs[a].name)<0)nodes[n].removeAttribute(attrs[a].name);
     }
   }
   var html=copy.outerHTML;
@@ -214,7 +214,8 @@ struct EduImport {
   @StorageLink('systemDark') @Watch('systemThemeChanged') systemDark: boolean = false;
   @State loaded: boolean = false;
   @State busy: boolean = false;
-  @State message: string = '登录教务后，打开「培养服务 → 我的课表 → 学期理论课表」，再解析课表。';
+  @State waitingForAi: boolean = false;
+  @State message: string = EDU_SCHOOLS[0].guide;
   @State preview: AppData | undefined = undefined;
   @State previewNotices: string[] = [];
   @State aiMode: boolean = false;
@@ -231,6 +232,10 @@ struct EduImport {
   private linkSourceUrl: string = '';
   private linkEntryUrl: string = '';
   private pageLoadFailed: boolean = false;
+  private aiCollectedContent: string = '';
+  private aiCollectedUrl: string = '';
+  private aiRequestId: string = '';
+  private aiJobId: string = '';
 
   aboutToAppear(): void {
     const host = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
@@ -264,6 +269,7 @@ struct EduImport {
   aboutToDisappear(): void { this.generation += 1; }
 
   onBackPress(): boolean {
+    if (this.waitingForAi) { return false; }
     if (this.busy) { this.message = '正在处理课表，请等待当前操作完成后返回'; return true; }
     if (this.preview) { this.dismissPreview(); return true; }
     if (this.timetableLinks.length) { this.dismissTimetableLinks(); return true; }
@@ -302,6 +308,13 @@ struct EduImport {
   private clearTimetableLinks(): void {
     this.timetableLinks = [];
     this.linkSourceUrl = '';
+  }
+
+  private clearAiRetryState(): void {
+    this.aiCollectedContent = '';
+    this.aiCollectedUrl = '';
+    this.aiRequestId = '';
+    this.aiJobId = '';
   }
 
   private dismissTimetableLinks(): void {
@@ -345,6 +358,23 @@ struct EduImport {
     }
   }
 
+  private openSchoolTimetable(): void {
+    const school = EDU_SCHOOLS[this.schoolIndex];
+    if (this.aiMode || !school.timetableUrl || !this.controllerAttached || !this.loaded ||
+      this.pageLoadFailed || this.busy || this.preview) { return; }
+    try {
+      const currentPage = this.controller.getUrl();
+      this.controller.loadUrl(school.timetableUrl);
+      if (currentPage !== school.timetableUrl && !this.linkEntryUrl) { this.linkEntryUrl = currentPage; }
+      this.loaded = false;
+      this.message = '正在打开课表页面…';
+      hilog.info(0x0000, 'EduImportWeb', 'Requested direct timetable page for %{public}s', school.id);
+    } catch (_) {
+      this.message = '无法打开课表页面，请重试';
+      hilog.warn(0x0000, 'EduImportWeb', 'Unable to open direct timetable page for %{public}s', school.id);
+    }
+  }
+
   private failPageLoad(message: string): void {
     this.pageLoadFailed = true;
     this.loaded = false;
@@ -371,7 +401,7 @@ struct EduImport {
       hilog.info(0x0000, 'EduImportWeb', 'Requested navigation with desktop UA');
     } catch (_) {
       this.loaded = false;
-      this.message = '学校网页加载失败，请重新选择学校或再次打开网址';
+      this.message = '教务网页加载失败。若学校限制校外访问，请按学校指引连接校园网或 WebVPN，然后重试。';
       hilog.warn(0x0000, 'EduImportWeb', 'Unable to start desktop navigation');
     }
   }
@@ -389,7 +419,7 @@ struct EduImport {
       this.clearTimetableLinks();
       this.linkEntryUrl = '';
       this.generation++;
-      this.message = this.aiMode ? '完成学校登录后，进入当前学期课表查询页面。' :
+      this.message = this.aiMode ? '用学校账号登录教务系统，打开当前学期课表后再点击「解析课表」。' :
         EDU_SCHOOLS[this.schoolIndex].guide;
       // Web's constructor src is not a navigation command for an attached controller.
       // Keep the existing browser/session and explicitly navigate the real Web component.
@@ -411,14 +441,20 @@ struct EduImport {
       const sourceUrl = this.controller.getUrl();
       const location = new url.URL(sourceUrl);
       if (location.protocol !== 'https:' || location.username || location.password || (!this.aiMode && !school.allowsHost(location.hostname))) { throw new Error('请回到所选学校的官方 HTTPS 教务课表页面后再解析'); }
-      const script = local ? await this.guatScript() : (this.aiMode ?
-        collectAiScript(await this.readPageScript('timetable-links.js')) : COLLECT_TABLES);
-      if (generation !== this.generation || sourceUrl !== this.controller.getUrl()) { throw new Error('页面已跳转，请在课表查询页重新解析'); }
-      const raw = await this.controller.runJavaScript(script);
-      // Decode the single JSON envelope supplied by ArkWeb, without repairing
-      // or repeatedly decoding a quoted HTML/string payload.
-      const content = JSON.parse(raw) as string;
-      if (generation !== this.generation || sourceUrl !== this.controller.getUrl()) { throw new Error('页面已跳转，请在课表查询页重新解析'); }
+      let content: string;
+      if (this.aiMode && this.aiCollectedContent && this.aiCollectedUrl === sourceUrl) {
+        content = this.aiCollectedContent;
+        hilog.info(0x0000, 'EduImportAi', 'Reusing collected timetable content for retry');
+      } else {
+        const script = local ? await this.guatScript() : (this.aiMode ?
+          collectAiScript(await this.readPageScript('timetable-links.js')) : COLLECT_TABLES);
+        if (generation !== this.generation || sourceUrl !== this.controller.getUrl()) { throw new Error('页面已跳转，请在课表查询页重新解析'); }
+        const raw = await this.controller.runJavaScript(script);
+        // Decode the single JSON envelope supplied by ArkWeb, without repairing
+        // or repeatedly decoding a quoted HTML/string payload.
+        content = JSON.parse(raw) as string;
+        if (generation !== this.generation || sourceUrl !== this.controller.getUrl()) { throw new Error('页面已跳转，请在课表查询页重新解析'); }
+      }
       if (this.aiMode && typeof content === 'string' && content.startsWith('LINKS:')) {
         const links = this.readTimetableLinks(content.slice(6), sourceUrl);
         if (links.length) {
@@ -430,18 +466,34 @@ struct EduImport {
         }
       }
       if (this.aiMode && content === 'NONE') { throw new Error('未找到可读取的课表，请先完成登录并进入课表查询页面'); }
+      if (this.aiMode && this.aiCollectedUrl !== sourceUrl) {
+        this.aiCollectedContent = content;
+        this.aiCollectedUrl = sourceUrl;
+        this.aiRequestId = util.generateRandomUUID();
+        this.aiJobId = '';
+        hilog.info(0x0000, 'EduImportAi', 'Collected timetable content for request retry');
+      }
       if (typeof content !== 'string' || !content.trim() || content.startsWith('LINKS:') || content.length > (this.aiMode ? AiCourseCodec.MAX_INPUT_BYTES : 1000000)) { throw new Error('页面未返回有效课表'); }
       let result: AppData;
       let notices: string[] = [];
       if (local) {
+        if (session.token) {
+          const info = await this.cloud.eduAiInfo(session).catch(() => undefined);
+          if (generation !== this.generation || sourceUrl !== this.controller.getUrl()) { throw new Error('页面已跳转，请在课表查询页重新解析'); }
+          if (session.token !== AppStore.shared().auth().token) { throw new Error('登录状态已变化，请重新操作'); }
+          if (info?.disabledSchoolIds.includes(school.id)) { throw new Error('该教务导入方式已停用，请返回选择其他导入方式'); }
+        }
         const collected = EduCourseCodec.collectedPage(content, AppStore.shared().snapshot());
         result = collected.data;
         notices = collected.notices;
       } else if (this.aiMode) {
+        this.waitingForAi = true;
         // 本地学期周数与节数随请求下发，服务端据此整批校验，避免「解析成功但保存失败」。
         const settings = AppStore.shared().snapshot().settings;
-        const parsed = await this.cloud.parseEduAi(content, settings.maxWeek, this.sectionCount(), session,
-          (): boolean => generation === this.generation && sourceUrl === this.controller.getUrl());
+        const parsed = this.aiJobId ? await this.cloud.resumeEduAiJob(this.aiJobId, session,
+          (): boolean => generation === this.generation && sourceUrl === this.controller.getUrl()) :
+          await this.cloud.parseEduAi(content, settings.maxWeek, this.sectionCount(), session,
+            (): boolean => generation === this.generation && sourceUrl === this.controller.getUrl(), school.id, this.aiRequestId);
         result = parsed.data;
         notices = parsed.notices;
       } else {
@@ -450,25 +502,98 @@ struct EduImport {
       if (generation !== this.generation || sourceUrl !== this.controller.getUrl()) { throw new Error('页面已跳转，请在课表查询页重新解析'); }
       if (!local && session.token !== AppStore.shared().auth().token) { throw new Error('登录状态已变化，请重新操作'); }
       if (!result.courses.length) { throw new Error('未解析到课程，未修改本机课表'); }
-      this.preview = result;
+      this.preparePreview(result, local ? undefined : session.token);
       this.previewNotices = notices;
       this.message = `解析到 ${result.courses.length} ${local ? '条上课安排' : '门课程'}${this.aiMode ? '，AI 可能识别有误，请逐项核对' : ''}，确认后替换本机课表。`;
     } catch (err) {
+      if (err instanceof EduAiPendingError) {
+        this.aiJobId = err.jobId;
+        hilog.warn(0x0000, 'EduImportAi', 'AI polling timed out, preserving job %{public}s for resume', err.jobId);
+      }
       if (!this.pageLoadFailed) { this.message = (err as Error).message || '解析失败，请检查页面和网络后重试'; }
     }
-    finally { this.busy = false; }
+    finally { this.waitingForAi = false; this.busy = false; }
   }
 
-  private async apply(): Promise<void> {
+  private async resumeAi(): Promise<void> {
+    if (this.busy || this.preview) { return; }
+    const session = AppStore.shared().auth();
+    if (!session.token) { this.message = '请登录后查看上次 AI 解析'; return; }
+    const generation = this.generation;
+    this.busy = true;
+    this.waitingForAi = true;
+    this.message = '正在查看上次 AI 解析…';
+    try {
+      const parsed = await this.cloud.resumeEduAi(session, (): boolean => generation === this.generation);
+      if (generation !== this.generation || session.token !== AppStore.shared().auth().token) { return; }
+      if (!parsed.data.courses.length) { throw new Error('上次解析没有有效课程'); }
+      this.clearTimetableLinks();
+      this.preparePreview(parsed.data, session.token);
+      this.previewNotices = parsed.notices;
+      this.message = `上次解析找到 ${parsed.data.courses.length} 门课程，请逐项核对后确认导入。`;
+    } catch (err) {
+      if (generation === this.generation) { this.message = (err as Error).message || '无法查看上次解析，请重试'; }
+    } finally {
+      this.waitingForAi = false;
+      this.busy = false;
+    }
+  }
+
+  @State private removedCourses: Course[] = [];
+  @State private duplicateCount: number = 0;
+  @State private overlapCount: number = 0;
+  private previewBase: string = '';
+  private previewSessionToken: string | undefined = undefined;
+
+  private courseKey(course: Course): string {
+    return JSON.stringify([course.name, course.teacher, course.location, course.dayIndex,
+      course.startSection, course.endSection, course.weeks.slice().sort((a: number, b: number): number => a - b)]);
+  }
+
+  private preparePreview(incoming: AppData, sessionToken: string | undefined): void {
+    const local = AppStore.shared().snapshot();
+    this.previewBase = JSON.stringify(local);
+    this.previewSessionToken = sessionToken;
+    const localKeys = new Set(local.courses.map((course: Course): string => this.courseKey(course)));
+    const incomingKeys = new Set(incoming.courses.map((course: Course): string => this.courseKey(course)));
+    this.removedCourses = local.courses.filter((course: Course): boolean => !incomingKeys.has(this.courseKey(course)));
+    this.duplicateCount = incoming.courses.filter((course: Course): boolean => localKeys.has(this.courseKey(course))).length;
+    this.overlapCount = incoming.courses.filter((course: Course): boolean => !localKeys.has(this.courseKey(course)) &&
+      local.courses.some((old: Course): boolean => old.dayIndex === course.dayIndex && old.startSection <= course.endSection &&
+        course.startSection <= old.endSection && course.weeks.some((week: number): boolean => old.weeks.includes(week)))).length;
+    this.preview = incoming;
+  }
+
+  private async apply(replace: boolean): Promise<void> {
     if (!this.preview || this.busy) { return; }
     this.busy = true;
     try {
       const store = AppStore.shared();
-      const data = cloneData(this.preview);
-      data.exams = store.snapshot().exams;
-      data.settings.themeMode = store.snapshot().settings.themeMode;
-      data.settings.cloudUpdatedAt = 0;
-      await store.save(data);
+      if (this.previewSessionToken !== undefined && this.previewSessionToken !== store.auth().token) {
+        this.dismissPreview();
+        throw new Error('登录状态已变化，请重新解析后确认');
+      }
+      const local = store.snapshot();
+      if (JSON.stringify(local) !== this.previewBase) { throw new Error('本机课表已变化，请重新解析后确认'); }
+      const incoming = cloneData(this.preview);
+      if (replace) {
+        incoming.exams = local.exams;
+        incoming.settings.themeMode = local.settings.themeMode;
+        incoming.settings.cloudUpdatedAt = 0;
+        await store.save(incoming, true, true);
+      } else {
+        const keys = new Set(local.courses.map((course: Course): string => this.courseKey(course)));
+        let nextId = Math.max(Date.now(), ...local.courses.map((course: Course): number => course.id));
+        for (const course of incoming.courses) {
+          const key = this.courseKey(course);
+          if (keys.has(key)) { continue; }
+          keys.add(key);
+          course.id = ++nextId;
+          local.courses.push(course);
+        }
+        local.settings.maxWeek = Math.max(local.settings.maxWeek, incoming.settings.maxWeek);
+        await store.save(local);
+      }
       this.getUIContext().getRouter().back();
     } catch (err) { this.message = (err as Error).message; }
     finally { this.busy = false; }
@@ -481,7 +606,7 @@ struct EduImport {
       Row({ space: 8 }) {
         Button() { Image($r('app.media.layout_back')).width(22).height(22).fillColor(this.accent()) }
           .id('edu-back').width(44).height(44).backgroundColor(Color.Transparent).accessibilityText('返回')
-          .enabled(!this.busy).onClick((): void => { if (!this.onBackPress()) { this.getUIContext().getRouter().back(); } })
+          .enabled(!this.busy || this.waitingForAi).onClick((): void => { if (!this.onBackPress()) { this.getUIContext().getRouter().back(); } })
         Text('教务导入').fontSize(21).fontWeight(this.dark ? 560 : 600, { enableVariableFontWeight: true }).fontColor(this.ink()).layoutWeight(1)
         Button('解析课表').id('edu-parse').attributeModifier(new GlassButton(this.dark, true)).fontWeight(this.dark ? 360 : 400).enabled(this.loaded && !this.busy && !this.preview).onClick((): void => { this.parse(); })
       }.width('100%').padding(12)
@@ -489,7 +614,7 @@ struct EduImport {
         Button('已适配教务').layoutWeight(1).enabled(!this.busy).attributeModifier(new GlassButton(this.dark, !this.aiMode)).fontWeight(this.dark ? 360 : 400)
           .onClick((): void => { this.selectSchool(this.schoolIndex); })
         Button('通用 AI 识别').id('edu-ai-mode').layoutWeight(1).enabled(!this.busy).attributeModifier(new GlassButton(this.dark, this.aiMode)).fontWeight(this.dark ? 360 : 400)
-          .onClick((): void => { this.aiMode = true; this.preview = undefined; this.previewNotices = []; this.clearTimetableLinks(); this.generation++; this.message = '完成学校登录后，进入当前学期课表查询页面。'; })
+          .onClick((): void => { this.aiMode = true; this.preview = undefined; this.previewNotices = []; this.clearTimetableLinks(); this.generation++; this.message = '用学校账号登录教务系统，打开当前学期课表后再点击「解析课表」。'; })
       }.padding({ left: 16, right: 16 }).width('100%')
       if (!this.aiMode && !this.preview) {
         Select(EDU_SCHOOLS.map((school: EduSchool): SelectOption => ({ value: school.name })))
@@ -497,8 +622,15 @@ struct EduImport {
           .font({ size: 14, weight: this.dark ? 360 : 400 }).fontColor(this.ink())
           .backgroundColor(this.surface()).borderRadius(12).enabled(!this.busy)
           .width('90%').onSelect((index: number): void => { this.selectSchool(index); })
+        if (EDU_SCHOOLS[this.schoolIndex].timetableUrl) {
+          Button('直达课表页').id('edu-open-timetable').attributeModifier(new GlassButton(this.dark))
+            .fontWeight(this.dark ? 360 : 400).enabled(this.loaded && !this.pageLoadFailed && !this.busy)
+            .onClick((): void => { this.openSchoolTimetable(); })
+        }
       }
       if (this.aiMode && !this.preview) {
+        Button('查看上次 AI 解析').id('edu-ai-resume').attributeModifier(new GlassButton(this.dark))
+          .enabled(!this.busy).onClick((): void => { this.resumeAi(); })
         Row({ space: 8 }) {
           TextInput({ text: this.address, placeholder: '学校官方 HTTPS 教务网址' }).id('edu-address').layoutWeight(1).fontWeight(this.dark ? 360 : 400).fontFeature('"tnum" 1').attributeModifier(new GlassInput(this.dark, this.addressEditing)).enabled(!this.busy).onChange((value: string): void => { this.address = value; })
             .onEditChange((editing: boolean): void => { this.addressEditing = editing; })
@@ -530,7 +662,11 @@ struct EduImport {
               this.pageHost = new url.URL(this.controller.getUrl()).hostname;
               this.loaded = this.aiMode || EDU_SCHOOLS[this.schoolIndex].allowsHost(this.pageHost);
               if (event.url === this.linkEntryUrl) { this.linkEntryUrl = ''; }
-              if (this.loaded && this.message === '正在打开课表页面…') { this.message = '确认课表已显示后，点击「解析课表」'; }
+              if (this.loaded && this.message === '正在打开课表页面…') {
+                this.message = this.aiMode ? '确认课表已显示后，点击「解析课表」' :
+                  (event.url === EDU_SCHOOLS[this.schoolIndex].timetableUrl ? '课表显示后，点击「解析课表」' :
+                    EDU_SCHOOLS[this.schoolIndex].guide);
+              }
             } catch (_) { this.loaded = false; this.pageHost = '未知网站'; }
           })
           .onErrorReceive((event): void => {
@@ -570,6 +706,14 @@ struct EduImport {
           Text('已解析的课程').fontSize(20).fontWeight(this.dark ? 560 : 600, { enableVariableFontWeight: true }).fontColor(this.ink())
           Scroll() {
             Column({ space: 10 }) {
+              Text(`${this.preview.settings.semesterYear} 学年 · 第 ${this.preview.settings.semesterTerm} 学期 · ${this.preview.settings.maxWeek} 周`).fontColor(this.ink())
+              Text(`合并时保留本机课程，跳过 ${this.duplicateCount} 项相同安排；${this.overlapCount} 项新安排与本机课程时间重叠。`).fontColor(this.ink())
+              if (this.removedCourses.length) {
+                Text(`选择替换将移除以下 ${this.removedCourses.length} 项本机安排`).fontColor(this.accent())
+                ForEach(this.removedCourses, (course: Course) => {
+                  Text(`${course.name} · 周${'日一二三四五六'.charAt((course.dayIndex + (this.preview?.settings.weekStartsOnSunday ? 0 : 1)) % 7)} · 第${course.startSection}–${course.endSection}节`).fontColor(this.ink())
+                }, (course: Course): string => String(course.id))
+              }
               if (this.previewNotices.length) {
                 Text('以下安排未注明具体星期和节次，未纳入本次导入，请按学校通知单独安排：').fontSize(14).fontColor(this.accent()).fontWeight(this.dark ? 460 : 500, { enableVariableFontWeight: true }).width('100%')
                 ForEach(this.previewNotices, (notice: string) => { Text(notice).fontSize(14).fontColor(this.ink()).fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true }).width('100%') })
@@ -577,8 +721,11 @@ struct EduImport {
               ForEach(this.preview.courses, (course: Course) => { Text(`${course.name} · 周${'日一二三四五六'.charAt((course.dayIndex + (this.preview?.settings.weekStartsOnSunday ? 0 : 1)) % 7)} · 第${course.startSection}–${course.endSection}节\n第${course.weeks.join('、')}周 · ${course.teacher} · ${course.location}`).fontSize(14).fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true }).fontFeature('"tnum" 1').fontColor(this.ink()).width('100%') })
             }.padding(20)
           }.layoutWeight(1)
-          Button('确认替换本机课表').id('edu-apply').enabled(!this.busy).width('90%').attributeModifier(new GlassButton(this.dark, true)).fontWeight(this.dark ? 360 : 400)
-            .onClick((): void => { AlertDialog.show({ title: '替换当前课表？', message: '本机课程将被替换，当前开学日期、作息与手动考试保留，学期周数会按课程需要扩展。建议提前导出备份。', primaryButton: { value: '取消', action: (): void => {} }, secondaryButton: { value: '确认替换', action: (): void => { this.apply(); } } }); })
+          if (this.message) { Text(this.message).fontColor(this.accent()).width('90%') }
+          Button('合并课程').id('edu-merge').enabled(!this.busy).width('90%').attributeModifier(new GlassButton(this.dark, true))
+            .onClick((): void => { this.apply(false); })
+          Button('替换本机课表').id('edu-apply').enabled(!this.busy).width('90%').attributeModifier(new GlassButton(this.dark)).fontWeight(this.dark ? 360 : 400)
+            .onClick((): void => { AlertDialog.show({ title: '替换当前课表？', message: '将保存一份本机恢复点，再替换课程。', primaryButton: { value: '取消', action: (): void => {} }, secondaryButton: { value: '确认替换', action: (): void => { this.apply(true); } } }); })
           Button('继续浏览').width('90%').backgroundColor(this.surface()).fontColor(this.ink()).fontWeight(this.dark ? 360 : 400).enabled(!this.busy).onClick((): void => this.dismissPreview())
         }.height('100%').width('100%').padding({ bottom: 20 }).attributeModifier(new GlassMaterial(this.dark, true))
       }

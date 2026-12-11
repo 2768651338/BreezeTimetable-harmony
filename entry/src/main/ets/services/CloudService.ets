@@ -1,5 +1,5 @@
 import { http } from '@kit.NetworkKit';
-import { url } from '@kit.ArkTS';
+import { url, util } from '@kit.ArkTS';
 import { AppData, AuthSession, Course, Exam, PartnerRelation, currentWeek, localDate } from '../model/Models';
 import { SnapshotCodec, SnapshotJson } from './SnapshotCodec';
 import { AppStore } from './AppStore';
@@ -137,6 +137,16 @@ export class CloudError extends Error {
   }
 }
 
+export class EduAiPendingError extends CloudError {
+  readonly jobId: string;
+  constructor(message: string, jobId: string) {
+    super(message);
+    this.jobId = jobId;
+  }
+}
+
+class CloudTransportError extends CloudError {}
+
 /** 邮箱绑定状态；enabled 反映后台是否开启了邮件发信通道。 */
 export class EmailBinding {
   enabled: boolean = false;
@@ -149,6 +159,7 @@ export class EduAiInfo {
   enabled: boolean = false;
   maxInputBytes: number = 256 * 1024;
   maxParts: number = 7;
+  disabledSchoolIds: string[] = [];
 }
 
 /** AI 解析结果：课程 + 服务端提示（未注明星期节次的安排等）。 */
@@ -163,6 +174,11 @@ export class EduAiParsed {
 }
 
 /** Stateless transport. The caller checks the captured account again before applying results. */
+export interface OwnedShare {
+  code: string;
+  expiresAt: number;
+}
+
 export class CloudService {
   private readonly base: string = AppEnvironment.API_BASE;
 
@@ -219,19 +235,42 @@ export class CloudService {
     return updated;
   }
 
-  async logout(session: AuthSession): Promise<void> {
-    if (!session.token) { return; }
-    try { await this.request('typechoUsers/signOut', { 'token': session.token }, session.token); }
+  async logout(session: AuthSession, allDevices: boolean = false): Promise<void> {
+    if (!session.token) {
+      if (allDevices) { throw new Error('请重新登录后再退出全部设备'); }
+      return;
+    }
+    const path = allDevices ? 'typechoUsers/signOutAll' : 'typechoUsers/signOut';
+    try { await this.request(path, { 'token': session.token }, session.token); }
     catch (error) {
-      if (!(error instanceof CloudError) || (error as CloudError).code !== 401) { throw error as Error; }
+      if (allDevices || !(error instanceof CloudError) || (error as CloudError).code !== 401) { throw error as Error; }
     }
   }
 
-  async restore(session: AuthSession): Promise<AppData> {
-    const body = await this.request('timetable/get', undefined, this.sessionToken(session));
+  async exportAccount(session: AuthSession): Promise<string> {
+    this.checkCapturedSession(session);
+    const body = await this.request('account/export', undefined, this.sessionToken(session));
+    this.checkCapturedSession(session);
+    return JSON.stringify(SnapshotJson.object(body['data'], '账号数据'));
+  }
+
+  async backupHistory(session: AuthSession): Promise<number[]> {
+    const body = await this.request('timetable/history', undefined, this.sessionToken(session));
+    this.checkCapturedSession(session);
+    return SnapshotJson.array(body['data'], '历史备份').map((item: Object): number => {
+      const row = SnapshotJson.object(item, '历史备份');
+      return SnapshotJson.number(row, 'updated', 0, 1, 9999999999);
+    });
+  }
+
+  async restore(session: AuthSession, version?: number): Promise<AppData> {
+    const path = version === undefined ? 'timetable/get' : `timetable/get?version=${version}`;
+    const body = await this.request(path, undefined, this.sessionToken(session));
+    this.checkCapturedSession(session);
     const result = SnapshotCodec.decode(this.snapshotText(body, '云端暂无课表备份'));
     const updated = this.updatedAt(body);
     if (updated <= 0) { throw new CloudError('云端备份缺少有效版本，不能安全恢复并继续同步'); }
+    if (version !== undefined && version !== updated) { throw new CloudError('云端返回的备份版本已变化，请重新选择'); }
     result.settings.cloudUpdatedAt = updated;
     return result;
   }
@@ -349,12 +388,30 @@ export class CloudService {
     const session = AppStore.shared().auth();
     const token = this.sessionToken(session);
     const fields: Record<string, string> = { 'params': SnapshotCodec.share(data, week, onlyCurrentWeek, hideRemarks) };
+    if (token) { fields['format'] = 'long'; }
     const body = await this.request('timetable/shareCode', fields, token);
     this.checkCapturedSession(session);
     const value = SnapshotJson.object(body['data'], '分享响应');
     const code = SnapshotJson.text(value, 'shareCode').trim().toUpperCase();
-    if (!/^[A-Z0-9]{6}$/.test(code)) { throw new CloudError('服务器返回的分享口令无效'); }
+    if (!/^(?:[A-Z0-9]{6}|[A-F0-9]{32})$/.test(code)) { throw new CloudError('服务器返回的分享口令无效'); }
     return code;
+  }
+
+  async listShares(session: AuthSession): Promise<OwnedShare[]> {
+    const body = await this.request('timetable/shares', undefined, this.sessionToken(session));
+    this.checkCapturedSession(session);
+    const data = SnapshotJson.object(body['data'], '分享列表');
+    return SnapshotJson.array(data['rows'], '分享列表').map((entry: Object): OwnedShare => {
+      const row = SnapshotJson.object(entry, '分享记录');
+      return { code: ShareCode.validate(SnapshotJson.text(row, 'code')), expiresAt: Number(row['expires_at']) };
+    });
+  }
+
+  async revokeShare(code: string, session: AuthSession): Promise<void> {
+    this.checkCapturedSession(session);
+    const fields: Record<string, string> = { 'shareCode': ShareCode.validate(code) };
+    await this.request('timetable/shares/revoke', fields, this.sessionToken(session));
+    this.checkCapturedSession(session);
   }
 
   async importShare(code: string): Promise<AppData> {
@@ -395,8 +452,14 @@ export class CloudService {
     return {
       enabled: SnapshotJson.flag(data, 'enabled', false),
       maxInputBytes: SnapshotJson.number(data, 'maxInputBytes', 256 * 1024, 32 * 1024, 1024 * 1024),
-      maxParts: SnapshotJson.number(data, 'maxParts', 7, 1, 64)
+      maxParts: SnapshotJson.number(data, 'maxParts', 7, 1, 64),
+      disabledSchoolIds: this.readDisabledSchoolIds(data)
     };
+  }
+
+  private readDisabledSchoolIds(data: Record<string, Object>): string[] {
+    const ids = data['disabledSchoolIds'];
+    return Array.isArray(ids) ? (ids as string[]).filter((id: string): boolean => typeof id === 'string') : [];
   }
 
   /**
@@ -404,42 +467,102 @@ export class CloudService {
    * 避免「解析成功但保存失败」。返回课程与需要用户注意的提示。
    */
   async parseEduAi(text: string, maxWeek: number, sectionCount: number, session: AuthSession,
-    isCurrent: () => boolean): Promise<EduAiParsed> {
+    isCurrent: () => boolean, schoolId: string = '', requestId: string = ''): Promise<EduAiParsed> {
     const token = this.sessionToken(session);
-    AiCourseCodec.validateInput(text);
+    const capabilities = await this.request('timetable/eduAiInfo', undefined, token);
+    this.checkCapturedSession(session);
+    if (!isCurrent()) {
+      throw new Error('导入已取消');
+    }
+    const capabilityData = SnapshotJson.object(capabilities['data'], 'AI 能力信息');
+    if (this.readDisabledSchoolIds(capabilityData).includes(schoolId)) {
+      throw new Error('该教务导入方式已停用，请返回选择其他导入方式');
+    }
+    const version = capabilityData['courseProtocolVersion'];
+    if (version !== undefined && version !== 1) {
+      throw new Error('当前应用不支持服务端的课表解析版本，请更新应用后重试');
+    }
+    AiCourseCodec.validateInput(text, SnapshotJson.number(capabilityData, 'maxInputBytes',
+      AiCourseCodec.MAX_INPUT_BYTES, 32 * 1024, AiCourseCodec.MAX_INPUT_BYTES));
     const base = AppStore.shared().snapshot();
     const fields: Record<string, string> = {
       'token': token, 'content': text,
-      'maxWeek': String(maxWeek), 'sectionCount': String(sectionCount), 'async': '1'
+      'maxWeek': String(maxWeek), 'sectionCount': String(sectionCount), 'async': '1', 'courseProtocolVersion': '1',
+      'requestId': requestId || util.generateRandomUUID()
     };
     const body = await this.request('timetable/parseEduAi', fields, token);
     this.checkCapturedSession(session);
     let payload = SnapshotJson.object(body['data'], 'AI 解析结果');
-    if (SnapshotJson.text(payload, 'status') === 'processing') {
-      const jobId = SnapshotJson.text(payload, 'jobId');
+    const jobId = SnapshotJson.text(payload, 'jobId');
+    if (jobId || SnapshotJson.text(payload, 'status') === 'processing') {
       if (!/^[0-9a-f-]{36}$/.test(jobId)) { throw new CloudError('AI 解析任务编号无效，请稍后重试'); }
-      payload = await this.awaitEduAiResult(jobId, session, isCurrent);
+      try {
+        payload = await this.awaitEduAiResult(jobId, session, isCurrent);
+      } catch (error) {
+        if (error instanceof CloudError && (error as CloudError).message.indexOf('超时') >= 0) {
+          throw new EduAiPendingError((error as Error).message, jobId);
+        }
+        throw error as Error;
+      }
     }
+    return this.decodeEduAiResult(payload, base);
+  }
+
+  async resumeEduAi(session: AuthSession, isCurrent: () => boolean): Promise<EduAiParsed> {
+    const body = await this.request('timetable/eduAiCurrent', undefined, this.sessionToken(session));
+    this.checkCapturedSession(session);
+    if (!body['data']) { throw new CloudError('没有可找回的 AI 解析任务，或任务已过期'); }
+    const current = SnapshotJson.object(body['data'], 'AI 解析任务');
+    const jobId = SnapshotJson.text(current, 'jobId');
+    if (!/^[0-9a-f-]{36}$/.test(jobId)) { throw new CloudError('AI 解析任务编号无效，请稍后重试'); }
+    const status = SnapshotJson.text(current, 'status');
+    const payload = await this.awaitEduAiResult(jobId, session, isCurrent, status === 'completed' || status === 'failed');
+    return this.decodeEduAiResult(payload, AppStore.shared().snapshot());
+  }
+
+  async resumeEduAiJob(jobId: string, session: AuthSession, isCurrent: () => boolean): Promise<EduAiParsed> {
+    if (!/^[0-9a-f-]{36}$/.test(jobId)) { throw new CloudError('AI 解析任务编号无效，请稍后重试'); }
+    const payload = await this.awaitEduAiResult(jobId, session, isCurrent, true);
+    return this.decodeEduAiResult(payload, AppStore.shared().snapshot());
+  }
+
+  private decodeEduAiResult(payload: Record<string, Object>, base: AppData): EduAiParsed {
     return new EduAiParsed(AiCourseCodec.courses(SnapshotJson.array(payload['courses'], 'AI 课程'), base),
       AiCourseCodec.notices(payload));
   }
 
   private async awaitEduAiResult(jobId: string, session: AuthSession,
-    isCurrent: () => boolean): Promise<Record<string, Object>> {
+    isCurrent: () => boolean, immediate: boolean = false): Promise<Record<string, Object>> {
     const deadline = Date.now() + 135000;
     const path = `timetable/eduAiResult?jobId=${encodeURIComponent(jobId)}`;
+    let pollDelayMs = 2000;
+    let skipDelay = immediate;
     while (Date.now() < deadline) {
-      await new Promise<void>((resolve: () => void): void => { setTimeout(resolve, 2000); });
+      if (!skipDelay) {
+        const delayMs = Math.min(pollDelayMs, deadline - Date.now());
+        await new Promise<void>((resolve: () => void): void => { setTimeout(resolve, delayMs); });
+      }
+      skipDelay = false;
       if (!isCurrent()) { throw new CloudError('页面已切换，请在当前学期课表页重新解析'); }
       this.checkCapturedSession(session);
-      const body = await this.request(path, undefined, session.token);
+      if (Date.now() >= deadline) { break; }
+      let body: Record<string, Object>;
+      try {
+        body = await this.request(path, undefined, session.token);
+      } catch (error) {
+        if (!(error instanceof CloudTransportError) || pollDelayMs === 8000) { throw error as Error; }
+        pollDelayMs *= 2;
+        continue;
+      }
+      pollDelayMs = 2000;
       this.checkCapturedSession(session);
+      if (!isCurrent()) { throw new CloudError('页面已切换，请在当前学期课表页重新解析'); }
       const data = SnapshotJson.object(body['data'], 'AI 解析结果');
       const status = SnapshotJson.text(data, 'status');
       if (status === 'completed') { return data; }
       if (status !== 'processing') { throw new CloudError('AI 解析任务状态异常，请稍后重试'); }
     }
-    throw new CloudError('等待 AI 解析结果超时，未导入课程，请稍后重试');
+    throw new CloudError('等待 AI 解析结果超时，尚未导入课程。请稍后点「查看上次 AI 解析」继续查看。');
   }
 
   async partnerTimetable(session: AuthSession): Promise<AppData> {
@@ -645,10 +768,10 @@ export class CloudService {
     try {
       let response: http.HttpResponse;
       try { response = await request.request(this.base + path, options); }
-      catch (_) { throw new CloudError('网络连接失败或超时，请检查网络后重试'); }
+      catch (_) { throw new CloudTransportError('网络连接失败或超时，请检查网络后重试'); }
       if (response.responseCode === 409) { throw new CloudError('云端课表已被其他设备更新（409），本次备份未覆盖云端，请先恢复并确认云端内容', 409); }
       if (response.responseCode === 401) {
-        if (path === 'typechoUsers/signOut') { throw new CloudError('退出未确认，请稍后重试'); }
+        if (path === 'typechoUsers/signOut' || path === 'typechoUsers/signOutAll') { throw new CloudError('退出未确认，请稍后重试'); }
         throw new CloudError('登录已失效，请重新登录', 401);
       }
       if (response.responseCode < 200 || response.responseCode >= 300) {
@@ -658,6 +781,14 @@ export class CloudService {
             const failure = SnapshotJson.object(JSON.parse(response.result as string) as Object, '服务器响应');
             message = SnapshotJson.text(failure, 'msg', message);
           } catch (_) { /* 网关非 JSON 错误保留 HTTP 提示。 */ }
+        }
+        const responseHeaders = response.header as Record<string, Object>;
+        if (responseHeaders) {
+          const key = Object.keys(responseHeaders).find((name: string): boolean => name.toLowerCase() === 'x-request-id');
+          const requestId = key === undefined ? undefined : responseHeaders[key];
+          if (typeof requestId === 'string' && /^[a-zA-Z0-9-]{16,64}$/.test(requestId)) {
+            message = `${message}（请求编号 ${requestId}）`;
+          }
         }
         throw new CloudError(message, response.responseCode);
       }

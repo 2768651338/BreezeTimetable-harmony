@@ -6,10 +6,10 @@ export class AiCourseCodec {
   /** 与 Android 及服务端 ai.maxInputBytes 默认值一致；运行时以 eduAiInfo 下发为准。 */
   static readonly MAX_INPUT_BYTES: number = 256 * 1024;
 
-  static validateInput(text: string): void {
+  static validateInput(text: string, maxInputBytes: number = AiCourseCodec.MAX_INPUT_BYTES): void {
     if (!text.trim()) { throw new Error('课表内容为空，请打开当前学期课表后重试'); }
-    if (text.length > AiCourseCodec.MAX_INPUT_BYTES || SnapshotJson.byteLength(text) > AiCourseCodec.MAX_INPUT_BYTES) {
-      throw new Error('课表内容超过 256 KiB，请仅打开当前学期课表后重试，本次未发送');
+    if (text.length > maxInputBytes || SnapshotJson.byteLength(text) > maxInputBytes) {
+      throw new Error('课表内容超过服务器限制，请仅打开当前学期课表后重试，本次未上传课表');
     }
   }
 

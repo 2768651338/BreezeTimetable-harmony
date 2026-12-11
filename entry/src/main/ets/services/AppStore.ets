@@ -35,11 +35,15 @@ export class AppStore {
   auth(): AuthSession { return JSON.parse(JSON.stringify(this.session)) as AuthSession; }
   authWarning(): string { return this.sessionWarning; }
 
-  save(next: AppData, resetCloudVersion: boolean = false): Promise<void> {
+  save(next: AppData, resetCloudVersion: boolean = false, keepRecovery: boolean = false): Promise<void> {
     const submitted = SnapshotCodec.decode(JSON.stringify(next));
     const captured = this.auth();
     const task = this.queue.then(async (): Promise<void> => {
       if (!this.prefs) { throw new Error('本地存储尚未就绪'); }
+      if (keepRecovery) {
+        await this.prefs.put('before_replace', JSON.stringify(this.data));
+        await this.prefs.flush();
+      }
       if (!resetCloudVersion && captured.uid === this.session.uid && captured.token === this.session.token) {
         // An HTTP acknowledgement may have been queued after the UI copied its
         // draft. Keep that newer version when this local save reaches the queue.
@@ -51,6 +55,13 @@ export class AppStore {
     });
     this.queue = task.catch((): void => {});
     return task;
+  }
+
+  async recoverySnapshot(): Promise<AppData | undefined> {
+    await this.queue;
+    if (!this.prefs) { throw new Error('本地存储尚未就绪'); }
+    const raw = await this.prefs.get('before_replace', '') as string;
+    return raw ? SnapshotCodec.decode(raw) : undefined;
   }
 
   async saveAuth(session: AuthSession): Promise<void> {

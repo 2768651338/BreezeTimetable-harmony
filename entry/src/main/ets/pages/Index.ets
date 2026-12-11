@@ -3,7 +3,7 @@ import { pasteboard } from '@kit.BasicServicesKit';
 import { window } from '@kit.ArkUI';
 import { AppData, AuthSession, Course, Exam, PartnerRelation, SectionTime, ScheduleTemplate, COURSE_COLORS, defaultData, cloneData, currentWeek, weekDates, dateText, termStatus, conflicts, mergeExams } from '../model/Models';
 import { AppStore } from '../services/AppStore';
-import { AppConfig, AppIntegrations, CloudService, CloudError, EmailBinding } from '../services/CloudService';
+import { AppConfig, AppIntegrations, CloudService, CloudError, EmailBinding, OwnedShare } from '../services/CloudService';
 import { url } from '@kit.ArkTS';
 import { SnapshotCodec } from '../services/SnapshotCodec';
 import { FileService } from '../services/FileService';
@@ -54,6 +54,8 @@ struct Index {
   @State fatal: string = '';
   @State busy: boolean = false;
   @State logoutConfirm: boolean = false;
+  @State logoutAllDevices: boolean = false;
+  private logoutSession: AuthSession = new AuthSession();
   @State updateChecking: boolean = false;
   @State updateMessage: string = '通过华为应用市场检查鸿蒙版更新';
   @State updateAvailable: boolean = false;
@@ -104,6 +106,11 @@ struct Index {
   @State clockUnlockRequest: number = 0;
   @State cooldown: number = 0;
   @State shareCode: string = '';
+  @State ownedShares: OwnedShare[] = [];
+  @State ownedSharesToken: string = '';
+  @State backupVersions: number[] = [];
+  @State backupHistoryToken: string = '';
+  private previewSession?: AuthSession;
   @State shareOnlyCurrentWeek: boolean = false;
   @State shareHideRemarks: boolean = true;
   @State shareGenerated: boolean = false;
@@ -550,9 +557,9 @@ struct Index {
     });
   }
 
-  private async persist(next: AppData, authorizeReminders: boolean = false, resetCloudVersion: boolean = false): Promise<void> {
+  private async persist(next: AppData, authorizeReminders: boolean = false, resetCloudVersion: boolean = false, keepRecovery: boolean = false): Promise<void> {
     const hadReminder = this.data.settings.reminderEnabled || this.data.settings.nextDaySummaryEnabled;
-    await this.store.save(next, resetCloudVersion);
+    await this.store.save(next, resetCloudVersion, keepRecovery);
     this.data = this.store.snapshot();
     this.backgroundStrength = this.data.settings.backgroundOpacity;
     this.gridSpacing = this.data.settings.gridSpacing;
@@ -845,11 +852,12 @@ struct Index {
     .accessibilityText('我已阅读并同意用户协议与隐私政策，可点开查看')
   }
 
-  private preview(next: AppData, partner: boolean = false): void { this.pending = next; this.partnerPreview = partner; this.previewWeek = currentWeek(next.settings); this.message = ''; }
+  private preview(next: AppData, partner: boolean = false, session?: AuthSession): void { this.pending = next; this.partnerPreview = partner; this.previewSession = session; this.previewWeek = currentWeek(next.settings); this.message = ''; }
 
   private importData(replace: boolean): void {
     this.run(async (): Promise<void> => {
       if (!this.pending) { return; }
+      if (this.previewSession) { this.checkSession(this.previewSession); }
       const imported = cloneData(this.pending);
       if (!replace) {
         const next = cloneData(this.data);
@@ -868,7 +876,7 @@ struct Index {
       } else {
         imported.settings.themeMode = this.data.settings.themeMode;
         imported.exams = mergeExams(this.data.exams, imported.exams);
-        await this.persist(imported);
+        await this.persist(imported, false, this.previewSession !== undefined, true);
         this.week = currentWeek(this.data.settings);
       }
       this.pending = undefined;
@@ -899,6 +907,26 @@ struct Index {
       this.shareCode = ''; this.shareGenerated = false;
       this.message = '查看周次已变化，请重新创建分享口令';
     }
+  }
+
+  private async loadOwnedShares(): Promise<void> {
+    const session = this.store.auth();
+    const rows = await this.cloud.listShares(session);
+    this.ownedShares = rows;
+    this.ownedSharesToken = session.token;
+  }
+
+  private confirmShareRevocation(code: string): void {
+    const session = this.store.auth();
+    if (!session.token || session.token !== this.ownedSharesToken) { return; }
+    AlertDialog.show({ title: '撤销分享口令？', message: '撤销后无法继续导入，已经另存的课表仍在对方设备上。',
+      primaryButton: { value: '取消', action: (): void => {} },
+      secondaryButton: { value: '确认撤销', action: (): void => {
+        this.run(async (): Promise<void> => {
+          await this.cloud.revokeShare(code, session);
+          this.ownedShares = this.ownedShares.filter((row: OwnedShare): boolean => row.code !== code);
+        });
+      } } });
   }
 
   private async createShareCode(): Promise<void> {
@@ -1938,27 +1966,70 @@ struct Index {
           })
           if (this.autoSyncMessage) { Text(this.autoSyncMessage).id('auto-sync-status').fontSize(13).fontColor(this.muted()).fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true }).fontFeature('"tnum" 1').width('100%') }
           this.action('从云端恢复', '先查看备份摘要，确认后才修改本地课表', (): void => {
-            this.run(async (): Promise<void> => { const session = this.store.auth(); const result = await this.cloud.restore(session); this.checkSession(session); this.preview(result); });
+            this.run(async (): Promise<void> => { const session = this.store.auth(); const result = await this.cloud.restore(session); this.checkSession(session); this.preview(result, false, session); });
           })
+          this.action('历史备份', '查看之前的云端版本', (): void => {
+            this.run(async (): Promise<void> => {
+              this.backupHistoryToken = '';
+              const session = this.store.auth();
+              const versions = await this.cloud.backupHistory(session);
+              this.checkSession(session);
+              this.backupVersions = versions;
+              this.backupHistoryToken = session.token;
+            });
+          })
+          if (this.backupHistoryToken === this.session.token && this.backupHistoryToken) {
+            if (this.backupVersions.length === 0) { Text('暂无历史备份').fontColor(this.muted()) }
+            ForEach(this.backupVersions, (version: number) => {
+              this.action(new Date(version * 1000).toLocaleString(), '查看此版本的课表预览', (): void => {
+                this.run(async (): Promise<void> => {
+                  const session = this.store.auth();
+                  if (session.token !== this.backupHistoryToken) { throw new Error('登录状态已变化，请重新读取历史备份'); }
+                  const result = await this.cloud.restore(session, version);
+                  this.checkSession(session);
+                  this.preview(result, false, session);
+                });
+              })
+            }, (version: number): string => String(version))
+          }
           this.action('查看伙伴课表', '读取已建立关系并授权分享的伙伴课表', (): void => {
             this.run(async (): Promise<void> => this.openPartnerPreview());
           })
           this.action('同步教务考试', '保留手动考试，更新教务排考', (): void => {
             this.run(async (): Promise<void> => { const session = this.store.auth(); const exams = await this.cloud.fetchExams(session); this.checkSession(session); const next = cloneData(this.data); next.exams = mergeExams(next.exams, exams, true); await this.persist(next); this.message = `已同步 ${exams.length} 场考试`; });
           })
+          this.action('导出账号数据', '保存个人资料、绑定邮箱和当前云备份', (): void => {
+            const session = this.store.auth();
+            this.run(async (): Promise<void> => {
+              const saved = await FileService.exportJson(this.context(), (): Promise<string> => this.cloud.exportAccount(session),
+                '晚风课表-账号数据', '账号数据');
+              if (saved) { this.message = '账号数据已保存'; }
+            });
+          })
           this.action('退出登录', '保留本机课表与考试', (): void => {
+            this.logoutAllDevices = false;
+            this.logoutSession = this.store.auth();
+            this.logoutConfirm = true;
+          })
+          this.action('退出全部设备', '其他设备也需要重新登录', (): void => {
+            this.logoutAllDevices = true;
+            this.logoutSession = this.store.auth();
             this.logoutConfirm = true;
           })
           if (this.logoutConfirm) {
-            Text('确认退出当前设备？其他设备不受影响，本机课程和考试将保留。').fontSize(14).fontColor(this.muted()).margin({ top: 12, bottom: 8 })
+            Text(this.logoutAllDevices ? '确认退出全部设备？所有设备都需要重新登录，本机课程和考试将保留。' :
+              '确认退出当前设备？其他设备不受影响，本机课程和考试将保留。').fontSize(14).fontColor(this.muted()).margin({ top: 12, bottom: 8 })
             this.action('确认退出', '需要连接网络完成退出', (): void => {
-              const captured = this.store.auth();
+              const captured = this.logoutSession;
+              const allDevices = this.logoutAllDevices;
               this.run(async (): Promise<void> => {
-                await this.cloud.logout(captured); this.checkSession(captured);
+                this.logoutConfirm = false;
+                this.checkSession(captured);
+                await this.cloud.logout(captured, allDevices); this.checkSession(captured);
                 this.autoSync.stop(); await this.store.saveAuth(new AuthSession()); this.session = new AuthSession();
                 this.clearPartner(); this.clearCloudConflict(); const next = cloneData(this.data);
                 next.settings.cloudUpdatedAt = 0; next.settings.autoSyncEnabled = false;
-                await this.persist(next, false, true); this.autoSyncMessage = ''; this.logoutConfirm = false;
+                await this.persist(next, false, true); this.autoSyncMessage = '';
               });
             })
             this.action('取消', '保持当前登录', (): void => { this.logoutConfirm = false; })
@@ -1974,6 +2045,15 @@ struct Index {
       Column({ space: 14 }) {
         this.action('晚风账号与云备份', this.session.token ? this.session.name : '登录、备份与恢复', (): void => { this.openAccountPage(); })
         this.action('教务导入', '登录学校教务系统并解析课表', (): void => { this.openEduImport(); })
+        this.action('替换前的本机课表', '查看上次替换前保存的本机版本', (): void => {
+          this.run(async (): Promise<void> => {
+            const previous = await this.store.recoverySnapshot();
+            if (!previous) { this.message = '暂无替换前的本机备份'; return; }
+            previous.settings.cloudUpdatedAt = 0;
+            previous.settings.autoSyncEnabled = false;
+            this.preview(previous);
+          });
+        })
         this.action('导出课表备份', '与 Android 版兼容的 JSON 文件', (): void => { this.run(async (): Promise<void> => { if (await FileService.exportJson(this.context(), SnapshotCodec.encode(this.data))) { this.message = '备份文件已导出'; } }); })
         this.action('导出完整课表图片', `第 ${this.week} 周 · 包含全部节次与课程明细`, (): void => { this.run(async (): Promise<void> => { if (await ImageExporter.export(this.context(), this.data, this.week, this.appName)) { this.message = '课表图片已导出'; } }); })
         this.action('保存课表图片到相册', `第 ${this.week} 周 · 包含全部节次与课程明细`, (): void => {
@@ -2013,12 +2093,27 @@ struct Index {
             .fontSize(12).fontColor(this.muted()).fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true }).lineHeight(20)
         }.width('100%').padding(18).borderRadius(18).attributeModifier(new GlassMaterial(this.dark))
         this.action('创建分享口令', '按上方选项生成课程与作息口令', (): void => { this.run(async (): Promise<void> => { await this.createShareCode(); }); })
+        if (this.session.token) {
+          this.action('查看我的分享', '查看有效期或撤销已创建的口令', (): void => {
+            this.run(async (): Promise<void> => { await this.loadOwnedShares(); });
+          })
+          if (this.ownedSharesToken === this.session.token) {
+            if (this.ownedShares.length === 0) {
+              Text('暂无有效分享').fontColor(this.muted())
+            }
+            ForEach(this.ownedShares, (share: OwnedShare) => {
+              this.action(share.code, `有效期至 ${new Date(share.expiresAt).toLocaleString()} · 点按可撤销`, (): void => {
+                this.confirmShareRevocation(share.code);
+              })
+            }, (share: OwnedShare): string => share.code)
+          }
+        }
         Text('分享口令有效期以服务端设置为准，过期后请重新创建。').id('share-validity').fontSize(13)
           .fontColor(this.muted()).fontWeight(this.dark ? 360 : 400, { enableVariableFontWeight: true })
         TextInput({ text: this.shareCode, placeholder: '输入口令，或粘贴分享文案、链接', controller: this.shareInput }).id('share-code').maxLength(2000).height(50).attributeModifier(new GlassInput(this.dark, this.focusedInput === 'share-code')).fontWeight(this.dark ? 360 : 400).fontFeature('"tnum" 1').enabled(!this.busy)
           .onEditChange((editing: boolean): void => this.fieldFocus('share-code', editing))
           .onFocus((): void => this.fieldFocus('share-code', true)).onBlur((): void => this.fieldFocus('share-code', false))
-          .accessibilityText('六位分享口令，也可粘贴完整分享文案或链接')
+          .accessibilityText('6 位或 32 位分享口令，也可粘贴完整分享文案或链接')
           .onChange((v: string): void => { if (v !== this.shareCode) { this.shareCode = v; this.shareGenerated = false; } })
         Row({ space: 10 }) {
           Button('复制口令').layoutWeight(1).attributeModifier(new GlassButton(this.dark)).fontWeight(this.dark ? 360 : 400).enabled(!!this.shareCode && !this.busy).onClick((): void => { this.run(async (): Promise<void> => this.copy(ShareCode.validate(this.shareCode))); })

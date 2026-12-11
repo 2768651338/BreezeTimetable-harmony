@@ -2,11 +2,14 @@ import { url } from '@kit.ArkTS';
 import { AppEnvironment } from './AppEnvironment';
 
 export class ShareCode {
+  private static isValid(code: string): boolean {
+    return /^(?:[A-Z0-9]{6}|[A-F0-9]{32})$/.test(code);
+  }
   static normalize(input: string): string {
     const text = input.trim();
     const plain = text.replace(/\s/g, '').toUpperCase();
-    if (/^[A-Z0-9]{6}$/.test(plain)) { return plain; }
-    const mention = /口令\s*[:：]\s*([A-Za-z0-9]{6})(?![A-Za-z0-9])/.exec(text);
+    if (ShareCode.isValid(plain)) { return plain; }
+    const mention = /口令\s*[:：]\s*([A-Fa-f0-9]{32}|[A-Za-z0-9]{6})(?![A-Za-z0-9])/.exec(text);
     if (mention) { return mention[1].toUpperCase(); }
     if (text.length > 2000) { return text; }
     try {
@@ -18,14 +21,14 @@ export class ShareCode {
         code = route.params.get('c') || route.params.get('shareCode') || '';
       }
       const normalized = code.trim().toUpperCase();
-      return /^[A-Z0-9]{6}$/.test(normalized) ? normalized : text;
+      return ShareCode.isValid(normalized) ? normalized : text;
     } catch (_) { return text; }
   }
 
   static validate(input: string): string {
-    if (input.length > 2000) { throw new Error('分享内容过长，请只粘贴六位口令或分享链接'); }
+    if (input.length > 2000) { throw new Error('分享内容过长，请只粘贴口令或分享链接'); }
     const code = ShareCode.normalize(input);
-    if (!/^[A-Z0-9]{6}$/.test(code)) { throw new Error('请输入六位分享口令，也可粘贴完整分享文案或链接'); }
+    if (!ShareCode.isValid(code)) { throw new Error('请输入 6 位或 32 位分享口令，也可粘贴完整分享文案或链接'); }
     return code;
   }
 
